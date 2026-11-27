@@ -178,12 +178,10 @@ export function formsOf(rgba, width, height) {
       return 0;
     };
     const byCount = [...colours].sort((x, y) => cmpBase(x, y) || (y.count - x.count) || (x.word - y.word));
-    const byLum = [...colours].sort((x, y) => cmpBase(x, y) || (lum(x) - lum(y)) || (x.word - y.word));
     forms.push({ ...buildPaletteForm(rgba, byCount), tag: 'plte-count', nColors: colours.length });
     if (colours.length > 2) {
       forms.push({ ...buildPaletteForm(rgba, spatialOrderPalette(rgba, width, height, colours)), tag: 'plte-spatial', nColors: colours.length });
     }
-    forms.push({ ...buildPaletteForm(rgba, byLum), tag: 'plte-lum', nColors: colours.length });
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -555,7 +553,7 @@ function fastScreenScore(raw, overhead, useFilt) {
 }
 
 function compositeL9Score(raw, choices, height, rowLen, overhead, isPalette, useFilt, bpp) {
-  const lvl = isPalette ? 6 : 4;
+  const lvl = isPalette ? 6 : 5;
   const z0 = deflateSync(raw, { level: lvl, memLevel: 8 }).length;
   const mono = (!useFilt ? z0 : Math.min(z0, deflateSync(raw, { level: lvl, memLevel: 8, strategy: constants.Z_FILTERED }).length)) + overhead;
   if (isPalette) return { score: mono, monoL9: mono };
@@ -580,10 +578,10 @@ function compositeL9Score(raw, choices, height, rowLen, overhead, isPalette, use
   for (let b = 0; b < cuts.length - 1; b++) {
     const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen;
     const dict = s > 0 ? raw.subarray(Math.max(0, s - 32768), s) : undefined;
-    const o0 = dict ? { level: 4, memLevel: 8, dictionary: dict } : { level: 4, memLevel: 8 };
+    const o0 = dict ? { level: 5, memLevel: 8, dictionary: dict } : { level: 5, memLevel: 8 };
     let sz = deflateRawSync(raw.subarray(s, e), o0).length;
     if (useFilt) {
-      const o1 = dict ? { level: 4, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict } : { level: 4, memLevel: 8, strategy: constants.Z_FILTERED };
+      const o1 = dict ? { level: 5, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict } : { level: 5, memLevel: 8, strategy: constants.Z_FILTERED };
       const sz1 = deflateRawSync(raw.subarray(s, e), o1).length;
       if (sz1 < sz) sz = sz1;
     }
@@ -660,8 +658,8 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     const runDeepBands = !isPalette || form.tag === 'plte-count';
     if (runDeepBands) {
       const pens = isPalette ? [0, 12] : [0, 32, 100];
-      const vsList = viterbiBandMultiPenalty(all, height, rowLen, structBandCuts, pens, 4, useFiltBand);
-      for (const v of vsList) evalCandidate(`vs-p${v.pen}`, v.raw, v.choices, 'vstruct', false);
+      const vsList = viterbiBandMultiPenalty(all, height, rowLen, structBandCuts, pens, 5, useFiltBand);
+      for (const v of vsList) evalCandidate(`vs-p${v.pen}`, v.raw, v.choices, 'vstruct', !isPalette && (v.pen === 32 || v.pen === 100));
 
       if (!isPalette && form.bpp === 1) {
         const cuts16 = []; for (let y = 0; y < height; y += 16) cuts16.push(y); cuts16.push(height);

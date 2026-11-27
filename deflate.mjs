@@ -956,10 +956,10 @@ export function deflateOptimal(data, {
   bpp = 1,
   filterChoices = null,
   structuralCuts = null,
-  maxDepthBT4 = 24,
-  maxChainHC3 = 8,
-  globalIters = 1,
-  blockIters = 3,
+  maxDepthBT4 = 28,
+  maxChainHC3 = 10,
+  globalIters = 2,
+  blockIters = 5,
   basins = 2,
   globalBasin = 1,
   twoPassSplit = false,
@@ -975,7 +975,17 @@ export function deflateOptimal(data, {
     if (splits1.length > 2) {
       const splitBlocks = [];
       for (let b = 0; b < splits1.length - 1; b++) {
-        splitBlocks.push(iterateOptimalBlock(core, data, splits1[b], splits1[b + 1], blockIters, basins, b + 17, null));
+        const sB = splits1[b], eB = splits1[b + 1];
+        // Filter-0-only blocks (raw pixels/palette) ALWAYS prefer match-heavy Basin 1; skip useless Basin 0 probe!
+        let onlyFix0 = false;
+        if (filterChoices) {
+          const r0 = Math.floor(sB / rowLen), r1 = Math.min(filterChoices.length - 1, Math.floor((eB - 1) / rowLen));
+          onlyFix0 = true;
+          for (let y = r0; y <= r1; y++) if (filterChoices[y] !== 0) { onlyFix0 = false; break; }
+        }
+        const blkBasins = onlyFix0 ? 1 : basins;
+        const blkSeed = onlyFix0 ? 1 : (b + 17);
+        splitBlocks.push(iterateOptimalBlock(core, data, sB, eB, blockIters, blkBasins, blkSeed, null));
       }
       const m1 = mergeAdjacentBlocks(core, data, splitBlocks, 2);
       if (m1.totalBits < bestTotalBits) {
