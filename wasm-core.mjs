@@ -21,6 +21,12 @@ export const OFF_RING_SRC    = 47104;      // 1024 x i32 (4 KiB, ends 51200)
 export const OFF_BKT_HI      = 51200;      // 29 x i32
 export const OFF_BKT_COST    = 51328;      // 29 x f32
 export const OFF_LEN_BKT     = 51456;      // 259 x u8
+export const OFF_LIT_FREQ    = 53248;      // 286 x u32
+export const OFF_DIST_FREQ   = 54528;      // 30 x u32
+export const OFF_LEN_TO_SYM  = 54784;      // 259 x u16
+export const OFF_LEN_TO_EX   = 55552;      // 259 x u8
+export const OFF_DIST_TO_EX  = 55808;      // 30 x u8 (indexed by distSym)
+export const OFF_EXTRA_OUT   = 56000;      // 1 x i32
 export const OFF_HEAD4       = 65536;      // 65536 x i32 (256 KiB)
 export const OFF_SON         = 327680;     // 131072 x i32 (512 KiB)
 export const OFF_HEAD3       = 851968;     // 65536 x i32 (256 KiB)
@@ -103,6 +109,7 @@ class FnBuilder {
   loadI32U(off = 0) { this.code.push(0x28, 0, ...uleb(off)); return this; }
   loadF32(off = 0) { this.code.push(0x2a, 2, ...uleb(off)); return this; }
   loadU8(off = 0) { this.code.push(0x2d, 0, ...uleb(off)); return this; }
+  loadU16(off = 0) { this.code.push(0x2f, 1, ...uleb(off)); return this; }
   storeI32(off = 0) { this.code.push(0x36, 2, ...uleb(off)); return this; }
   storeF32(off = 0) { this.code.push(0x38, 2, ...uleb(off)); return this; }
   block(fn) { this.code.push(0x02, VOID); fn(); this.code.push(0x0b); return this; }
@@ -432,7 +439,7 @@ function compileWasmModule() {
       f0.get(prevEq).eqz().if_(() => {
         f0.get(b0).set(hRs);
         f0.get(hRs).i32c(2).shl().loadI32(OFF_HEAD_RS).set(cur);
-        f0.i32c(24).set(steps);
+        f0.i32c(40).set(steps);
         f0.block(() => f0.loop(() => {
           f0.get(cur).get(minPos).ltS().brIf(1);
           f0.get(steps).i32c(0).leS().brIf(1);
@@ -473,7 +480,7 @@ function compileWasmModule() {
         f0.get(b0).i32c(11).shl().get(b1).i32c(5).shl().xor().get(b2).xor()
           .i32c(-1640531527).mul().i32c(16).shrU().i32c(256).or().set(hRs);
         f0.get(hRs).i32c(2).shl().loadI32(OFF_HEAD_RS).set(cur);
-        f0.i32c(24).set(steps);
+        f0.i32c(40).set(steps);
         f0.block(() => f0.loop(() => {
           f0.get(cur).get(minPos).ltS().brIf(1);
           f0.get(steps).i32c(0).leS().brIf(1);
@@ -515,10 +522,13 @@ function compileWasmModule() {
       });
     });
 
-    // 3b. HC3 (skip ONLY when topLen >= 4 AND bestDist[4] <= bpp!)
+    // 3b. HC3: ALWAYS insert into HEAD3 so later positions never miss 3-byte matches; skip search only when bestDist[4] <= bpp!
+    f0.get(h3).i32c(2).shl().loadI32(OFF_HEAD3).set(cur);
+    f0.get(i).i32c(65535).and().i32c(2).shl()
+      .get(cur).storeI32(OFF_PREV3);
+    f0.get(h3).i32c(2).shl().get(i).storeI32(OFF_HEAD3);
     f0.get(topLen).i32c(4).ltS()
       .i32c(4 * 4).loadI32(OFF_BEST_DIST).get(bpp).gtS().or().if_(() => {
-      f0.get(h3).i32c(2).shl().loadI32(OFF_HEAD3).set(cur);
       f0.get(maxHC3).set(steps);
       f0.block(() => f0.loop(() => {
         f0.get(cur).get(minPos).ltS().brIf(1);
@@ -540,9 +550,6 @@ function compileWasmModule() {
         f0.get(cur).i32c(65535).and().i32c(2).shl().loadI32(OFF_PREV3).set(cur);
         f0.br(0);
       }));
-      f0.get(i).i32c(65535).and().i32c(2).shl()
-        .get(h3).i32c(2).shl().loadI32(OFF_HEAD3).storeI32(OFF_PREV3);
-      f0.get(h3).i32c(2).shl().get(i).storeI32(OFF_HEAD3);
     });
 
     // 3c. Forward-Only Dual-Stride Run-End BT4 (ZERO degenerate chains, 100% exact >run matches!)
@@ -954,20 +961,82 @@ function compileWasmModule() {
 
   f1.get(pLen).i32c(2).shl().loadF32(OFF_DP);
 
+  // ---- Function 2: collectStats(start, end) -> count (populates OFF_LIT_FREQ, OFF_DIST_FREQ, OFF_EXTRA_OUT) ----
+  const f2 = new FnBuilder([I32, I32], [I32]);
+  const cStart = 0, cEnd = 1;
+  const cCur = f2.addLocal(I32);
+  const cCnt = f2.addLocal(I32);
+  const cEx = f2.addLocal(I32);
+  const cPk = f2.addLocal(I32);
+  const cL = f2.addLocal(I32);
+  const cD = f2.addLocal(I32);
+  const cDSym = f2.addLocal(I32);
+  const cIdx = f2.addLocal(I32);
+
+  // Zero LIT_FREQ[0..285] & DIST_FREQ[0..29]
+  f2.i32c(0).set(cIdx);
+  f2.block(() => f2.loop(() => {
+    f2.get(cIdx).i32c(286).geS().brIf(1);
+    f2.get(cIdx).i32c(2).shl().i32c(0).storeI32(OFF_LIT_FREQ);
+    f2.get(cIdx).i32c(1).add().set(cIdx);
+    f2.br(0);
+  }));
+  f2.i32c(0).set(cIdx);
+  f2.block(() => f2.loop(() => {
+    f2.get(cIdx).i32c(30).geS().brIf(1);
+    f2.get(cIdx).i32c(2).shl().i32c(0).storeI32(OFF_DIST_FREQ);
+    f2.get(cIdx).i32c(1).add().set(cIdx);
+    f2.br(0);
+  }));
+
+  f2.get(cEnd).get(cStart).sub().set(cCur);
+  f2.i32c(0).set(cCnt);
+  f2.i32c(0).set(cEx);
+  f2.block(() => f2.loop(() => {
+    f2.get(cCur).i32c(0).leS().brIf(1);
+    f2.get(cCur).i32c(2).shl().loadI32(OFF_BACK).set(cPk);
+    f2.get(cPk).i32c(511).and().set(cL);
+    f2.get(cPk).i32c(9).shrU().set(cD);
+    f2.get(cCur).get(cL).sub().set(cCur);
+    f2.get(cCnt).i32c(1).add().set(cCnt);
+    f2.get(cD).eqz().if_(
+      () => {
+        f2.get(cStart).get(cCur).add().loadU8(OFF_DATA).i32c(2).shl().set(cIdx);
+        f2.get(cIdx).get(cIdx).loadI32(OFF_LIT_FREQ).i32c(1).add().storeI32(OFF_LIT_FREQ);
+      },
+      () => {
+        f2.get(cL).i32c(1).shl().loadU16(OFF_LEN_TO_SYM).i32c(2).shl().set(cIdx);
+        f2.get(cIdx).get(cIdx).loadI32(OFF_LIT_FREQ).i32c(1).add().storeI32(OFF_LIT_FREQ);
+        f2.get(cD).loadU8(OFF_DIST_TO_SYM).set(cDSym);
+        f2.get(cDSym).i32c(2).shl().set(cIdx);
+        f2.get(cIdx).get(cIdx).loadI32(OFF_DIST_FREQ).i32c(1).add().storeI32(OFF_DIST_FREQ);
+        f2.get(cEx)
+          .get(cL).loadU8(OFF_LEN_TO_EX).add()
+          .get(cDSym).loadU8(OFF_DIST_TO_EX).add()
+          .set(cEx);
+      }
+    );
+    f2.br(0);
+  }));
+  f2.i32c(0).get(cEx).storeI32(OFF_EXTRA_OUT);
+  f2.get(cCnt);
+
   const typeSec = section(1, [
-    2,
+    3,
     0x60, 5, I32, I32, I32, I32, I32, 1, I32,
     0x60, 2, I32, I32, 1, F32,
+    0x60, 2, I32, I32, 1, I32,
   ]);
-  const funcSec = section(3, [2, 0, 1]);
+  const funcSec = section(3, [3, 0, 1, 2]);
   const memSec = section(5, [1, 0x00, ...uleb(MEM_PAGES)]);
   const expSec = section(7, [
-    3,
+    4,
     ...strBytes('mem'), 0x02, 0,
     ...strBytes('buildMatchTable'), 0x00, 0,
     ...strBytes('optimalParse'), 0x00, 1,
+    ...strBytes('collectStats'), 0x00, 2,
   ]);
-  const codeSec = section(10, [2, ...f0.encodeBody(), ...f1.encodeBody()]);
+  const codeSec = section(10, [3, ...f0.encodeBody(), ...f1.encodeBody(), ...f2.encodeBody()]);
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     ...typeSec, ...funcSec, ...memSec, ...expSec, ...codeSec,
@@ -976,12 +1045,12 @@ function compileWasmModule() {
 
 let cached = null;
 
-export function getWasmCore(distToSym, lenBase, lenToSym) {
+export function getWasmCore(distToSym, lenBase, lenToSym, lenToExtra, distExtra) {
   if (cached) return cached;
   const bin = compileWasmModule();
   const mod = new WebAssembly.Module(bin);
   const inst = new WebAssembly.Instance(mod);
-  const { mem, buildMatchTable, optimalParse } = inst.exports;
+  const { mem, buildMatchTable, optimalParse, collectStats } = inst.exports;
   const buf = mem.buffer;
   const u8 = new Uint8Array(buf);
   u8.set(distToSym, OFF_DIST_TO_SYM);
@@ -989,15 +1058,22 @@ export function getWasmCore(distToSym, lenBase, lenToSym) {
   for (let b = 0; b < 29; b++) bktHi[b] = b === 28 ? 258 : lenBase[b + 1] - 1;
   const lenBkt = new Uint8Array(buf, OFF_LEN_BKT, 259);
   for (let l = 3; l <= 258; l++) lenBkt[l] = lenToSym[l] - 257;
+  new Uint16Array(buf, OFF_LEN_TO_SYM, 259).set(lenToSym);
+  if (lenToExtra) u8.set(lenToExtra, OFF_LEN_TO_EX);
+  if (distExtra) u8.set(distExtra, OFF_DIST_TO_EX);
   cached = {
     buildMatchTable,
     optimalParse,
+    collectStats,
     u8,
     litCost: new Float32Array(buf, OFF_LIT_COST, 286),
     lenFull: new Float32Array(buf, OFF_LEN_FULL, 259),
     bktCost: new Float32Array(buf, OFF_BKT_COST, 29),
     distFull: new Float32Array(buf, OFF_DIST_FULL, 30),
     strides: new Int32Array(buf, OFF_STRIDES, 24),
+    litFreq: new Uint32Array(buf, OFF_LIT_FREQ, 286),
+    distFreq: new Uint32Array(buf, OFF_DIST_FREQ, 30),
+    extraOut: new Int32Array(buf, OFF_EXTRA_OUT, 1),
     data: new Uint8Array(buf, OFF_DATA, 3750000),
     rle: new Int32Array(buf, OFF_RLE, 3750000),
     moff: new Int32Array(buf, OFF_MOFF, 3750001),
