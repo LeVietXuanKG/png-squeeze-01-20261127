@@ -366,7 +366,7 @@ function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level
       costMat[b * 25 + t * 5 + t] = sameSz[t];
     }
     for (let t = 0; t < 5; t++) {
-      const competitive = sameSz[t] <= minSame * 1.08 + 60;
+      const competitive = sameSz[t] <= minSame * 1.06 + 40;
       for (let pt = 0; pt < 5; pt++) {
         if (pt === t) continue;
         costMat[b * 25 + pt * 5 + t] = competitive
@@ -481,8 +481,8 @@ function snapTransitionsWide(all, baseChoices, height, rowLen, useFiltered = fal
     const fR = choices[ty];
     const prevT = idx > 0 ? trans[idx - 1] : 0;
     const nextT = idx + 1 < trans.length ? trans[idx + 1] : height;
-    const lo = Math.max(prevT + 1, ty - 12);
-    const hi = Math.min(nextT - 1, ty + 12);
+    const lo = Math.max(prevT + 1, ty - 8);
+    const hi = Math.min(nextT - 1, ty + 8);
     if (lo >= hi) continue;
 
     const winStart = Math.max(0, lo - 4);
@@ -548,20 +548,14 @@ function chunkOverhead(form) {
 }
 
 function fastScreenScore(raw, overhead, useFilt) {
-  const z0 = deflateSync(raw, { level: 2, memLevel: 8 }).length;
+  const z0 = deflateSync(raw, { level: 1, memLevel: 8 }).length;
   if (!useFilt) return z0 + overhead;
-  const z1 = deflateSync(raw, { level: 2, memLevel: 8, strategy: constants.Z_FILTERED }).length;
+  const z1 = deflateSync(raw, { level: 1, memLevel: 8, strategy: constants.Z_FILTERED }).length;
   return Math.min(z0, z1) + overhead;
 }
 
-/**
- * Multi-Block-Aware Composite L9 Score:
- * Combines monolithic L9 with macro-segment-split L9 (for contiguous filter runs >= 24 rows,
- * with a fair 35B/split header regularization) so monolithic zlib never falsely discards
- * coherent multi-filter regions like i008's Up panel while never over-rewarding fragmented switches!
- */
 function compositeL9Score(raw, choices, height, rowLen, overhead, isPalette, useFilt, bpp) {
-  const lvl = isPalette ? 9 : 6;
+  const lvl = isPalette ? 6 : 4;
   const z0 = deflateSync(raw, { level: lvl, memLevel: 8 }).length;
   const mono = (!useFilt ? z0 : Math.min(z0, deflateSync(raw, { level: lvl, memLevel: 8, strategy: constants.Z_FILTERED }).length)) + overhead;
   if (isPalette) return { score: mono, monoL9: mono };
@@ -586,10 +580,10 @@ function compositeL9Score(raw, choices, height, rowLen, overhead, isPalette, use
   for (let b = 0; b < cuts.length - 1; b++) {
     const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen;
     const dict = s > 0 ? raw.subarray(Math.max(0, s - 32768), s) : undefined;
-    const o0 = dict ? { level: 5, memLevel: 8, dictionary: dict } : { level: 5, memLevel: 8 };
+    const o0 = dict ? { level: 4, memLevel: 8, dictionary: dict } : { level: 4, memLevel: 8 };
     let sz = deflateRawSync(raw.subarray(s, e), o0).length;
     if (useFilt) {
-      const o1 = dict ? { level: 5, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict } : { level: 5, memLevel: 8, strategy: constants.Z_FILTERED };
+      const o1 = dict ? { level: 4, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict } : { level: 4, memLevel: 8, strategy: constants.Z_FILTERED };
       const sz1 = deflateRawSync(raw.subarray(s, e), o1).length;
       if (sz1 < sz) sz = sz1;
     }
@@ -658,23 +652,23 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       evalCandidate('minsum', assembleRows(all, minsum, height, rowLen), minsum, 'heur');
     }
 
-    // 2. Structural Zero-Up Hybrid Band (level 6 on palette -> beats #1 on i001!)
-    const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, isPalette ? 6 : 4, useFiltBand);
+    // 2. Structural Zero-Up Hybrid Band
+    const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, isPalette ? 5 : 4, useFiltBand);
     evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', !isPalette || form.tag === 'plte-count');
 
     // 3. Multi-Penalty 5x5 Context-Viterbi DP + 1-row incremental zlib
     const runDeepBands = !isPalette || form.tag === 'plte-count';
     if (runDeepBands) {
       const pens = isPalette ? [0, 12] : [0, 32, 100];
-      const vsList = viterbiBandMultiPenalty(all, height, rowLen, structBandCuts, pens, 5, useFiltBand);
-      for (const v of vsList) evalCandidate(`vs-p${v.pen}`, v.raw, v.choices, 'vstruct', !isPalette && (v.pen === 32 || v.pen === 100));
+      const vsList = viterbiBandMultiPenalty(all, height, rowLen, structBandCuts, pens, 4, useFiltBand);
+      for (const v of vsList) evalCandidate(`vs-p${v.pen}`, v.raw, v.choices, 'vstruct', false);
 
       if (!isPalette && form.bpp === 1) {
         const cuts16 = []; for (let y = 0; y < height; y += 16) cuts16.push(y); cuts16.push(height);
         const v16List = viterbiBandMultiPenalty(all, height, rowLen, cuts16, pens, 3, useFiltBand);
         for (const v of v16List) evalCandidate(`v16-p${v.pen}`, v.raw, v.choices, 'v16', v.pen === 0);
 
-        const r1d = incRowZlib(all, height, rowLen, 1, 3, constants.Z_DEFAULT_STRATEGY, 0, 16384);
+        const r1d = incRowZlib(all, height, rowLen, 1, 2, constants.Z_DEFAULT_STRATEGY, 0, 16384);
         evalCandidate('row1d', r1d.raw, r1d.choices, 'row1', true);
       }
     }
@@ -686,15 +680,11 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       if (bestCand) {
         const snap = snapTransitionsWide(all, bestCand.choices, height, rowLen, useFiltBand);
         evalCandidate('snap1', snap.raw, snap.choices, 'snapped', true);
-        if (zeroCount > 0) {
-          const su2 = smartExactUp(snap.choices, isZeroUp, 2);
-          evalCandidate('snap1+up2', assembleRows(all, su2, height, rowLen), su2, 'snapped-up', false);
-        }
       }
     }
   }
 
-  // Composite Multi-Block-Aware L6/L9 re-ranking of top 4 + pinned candidates!
+  // Composite Multi-Block-Aware L4/L6 re-ranking of top 3 + pinned candidates!
   results.sort((a, b) => a.estTotal - b.estTotal);
   const topPool = [];
   const inPool = new Set();
@@ -706,7 +696,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     r.monoL9 = monoL9;
     topPool.push(r);
   };
-  for (let i = 0; i < Math.min(4, results.length); i++) addL9(results[i]);
+  for (let i = 0; i < Math.min(3, results.length); i++) addL9(results[i]);
   for (const r of mustL9) addL9(r);
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);

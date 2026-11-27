@@ -581,23 +581,23 @@ function iterateOptimalBlock(core, data, start, end, iterations = 7, basins = 2,
   if (warmState) {
     winState = runBasin(warmState.basin, iterations, 2, warmState.state);
   } else if (basins === 1) {
-    winState = runBasin(0, iterations, 0, null);
+    winState = runBasin(seed & 1, iterations, 0, null);
   } else {
-    // Ultra-fast 1-iter dual-basin probe -> full iterations on winner, runner-up only if within 1.8%!
+    // Ultra-fast 1-iter dual-basin probe -> winner gets remaining iters, runner-up only if within 0.8%!
     const p0 = runBasin(0, 1, 0, null);
     const p1 = runBasin(1, 1, 0, null);
     const rem = Math.max(0, iterations - 1);
     if (rem > 0) {
       if (p0.basinBest <= p1.basinBest) {
         winState = runBasin(0, rem, 1, p0);
-        if (p1.basinBest <= p0.basinBest * 1.012 && rem >= 4) {
-          const r1 = runBasin(1, Math.min(2, rem >> 1), 1, p1);
+        if (p1.basinBest <= p0.basinBest * 1.008 && rem >= 4) {
+          const r1 = runBasin(1, 2, 1, p1);
           if (r1.basinBest < winState.basinBest) winState = r1;
         }
       } else {
         winState = runBasin(1, rem, 1, p1);
-        if (p0.basinBest <= p1.basinBest * 1.012 && rem >= 4) {
-          const r0 = runBasin(0, Math.min(2, rem >> 1), 1, p0);
+        if (p0.basinBest <= p1.basinBest * 1.008 && rem >= 4) {
+          const r0 = runBasin(0, 2, 1, p0);
           if (r0.basinBest < winState.basinBest) winState = r0;
         }
       }
@@ -639,7 +639,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
   }
   if (extraByteCuts) for (const bc of extraByteCuts) addByteCut(bc);
 
-  const targetSegs = Math.min(48, Math.max(18, Math.floor(m / 440)));
+  const targetSegs = Math.min(38, Math.max(16, Math.floor(m / 500)));
   const step = Math.floor(m / targetSegs);
   for (let k = 1; k < targetSegs; k++) {
     let idx = k * step;
@@ -647,7 +647,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
     if (idx > 0 && idx < m) candSet.add(idx);
   }
 
-  for (const frac of [24, 52]) {
+  for (const frac of [24, 48]) {
     const win = Math.max(160, Math.floor(m / frac));
     if (m <= win * 3) continue;
     const strideS = Math.max(40, Math.floor(win / 4));
@@ -665,7 +665,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
     scores.sort((a, b) => b.div - a.div);
     const picked = [];
     for (const sc of scores) {
-      if (picked.length >= 14) break;
+      if (picked.length >= 12) break;
       if (picked.every((p) => Math.abs(p - sc.c) >= Math.floor(win * 0.45))) {
         picked.push(sc.c);
         candSet.add(sc.c);
@@ -674,7 +674,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
   }
 
   const rawCands = [...candSet].sort((a, b) => a - b);
-  const minGap = Math.max(120, Math.floor(m / 48));
+  const minGap = Math.max(140, Math.floor(m / 38));
   const cands = [0];
   for (let i = 1; i < rawCands.length - 1; i++) {
     if (rawCands[i] - cands[cands.length - 1] >= minGap && m - rawCands[i] >= minGap) cands.push(rawCands[i]);
@@ -934,7 +934,7 @@ function mergeAdjacentBlocks(core, data, blocks, mergeIters) {
         }
       }
       const fastComb = fastDynamicBlockBits(lf, df, ex);
-      if (fastComb <= combBits + 160) tryMerge = true;
+      if (fastComb <= combBits + 80) tryMerge = true;
     }
     if (tryMerge) {
       const donor = (a.end - a.start >= c.end - c.start ? a : c);
@@ -956,15 +956,16 @@ export function deflateOptimal(data, {
   bpp = 1,
   filterChoices = null,
   structuralCuts = null,
-  maxDepthBT4 = 48,
-  maxChainHC3 = 16,
-  globalIters = 3,
-  blockIters = 7,
+  maxDepthBT4 = 24,
+  maxChainHC3 = 8,
+  globalIters = 1,
+  blockIters = 3,
   basins = 2,
-  twoPassSplit = true,
+  globalBasin = 1,
+  twoPassSplit = false,
 } = {}) {
   const { core } = loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3);
-  const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, basins, 1, null);
+  const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, 1, globalBasin, null);
 
   let bestBlocks = [single];
   let bestTotalBits = single.bits;
@@ -976,7 +977,7 @@ export function deflateOptimal(data, {
       for (let b = 0; b < splits1.length - 1; b++) {
         splitBlocks.push(iterateOptimalBlock(core, data, splits1[b], splits1[b + 1], blockIters, basins, b + 17, null));
       }
-      const m1 = mergeAdjacentBlocks(core, data, splitBlocks, 3);
+      const m1 = mergeAdjacentBlocks(core, data, splitBlocks, 2);
       if (m1.totalBits < bestTotalBits) {
         bestTotalBits = m1.totalBits;
         bestBlocks = m1.blocks;

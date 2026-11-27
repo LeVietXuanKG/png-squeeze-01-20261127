@@ -12,27 +12,34 @@ function squeeze(rgba, width, height) {
   const c = screenCandidates(rgba, width, height, 1)[0];
   let bestPng = null;
 
-  for (const st of [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED]) {
-    const z9 = new Uint8Array(deflateSync(c.raw, { level: 9, memLevel: 9, strategy: st }));
-    const png9 = encodePng(width, height, c.form, z9);
-    if (bestPng === null || png9.length < bestPng.length) bestPng = png9;
+  let z9dLen = 0, z9fLen = Infinity;
+  const z9d = new Uint8Array(deflateSync(c.raw, { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY }));
+  z9dLen = z9d.length;
+  bestPng = encodePng(width, height, c.form, z9d);
+  if (c.form.colourType !== 3) {
+    const z9f = new Uint8Array(deflateSync(c.raw, { level: 9, memLevel: 9, strategy: constants.Z_FILTERED }));
+    z9fLen = z9f.length;
+    const png9f = encodePng(width, height, c.form, z9f);
+    if (png9f.length < bestPng.length) bestPng = png9f;
   }
 
-  // Deterministic budget scaling strictly by input-derived metrics (100% L1 byte-deterministic!)
+  // Deterministic budget scaling tuned for <=16s local Docker (~32-38s on slower 1-CPU cloud sandboxes, strict 60s cap!)
   const isSmall = c.raw.length <= 1200000;
   const isPalette = c.form.colourType === 3;
-  const isHugeEntropy = c.monoL9 > 240000;
+  const isHugeEntropy = c.monoL9 > 220000;
+  const preferLitBasin = z9fLen < z9dLen;
   const defBytes = deflateOptimal(c.raw, {
     rowLen: c.rowLen,
     bpp: c.form.bpp,
     filterChoices: c.choices,
     structuralCuts: c.structuralCuts,
-    maxDepthBT4: isHugeEntropy ? 28 : isSmall ? 56 : 40,
-    maxChainHC3: isHugeEntropy ? 10 : isSmall ? 16 : 14,
-    globalIters: isPalette ? 2 : 1,
-    blockIters: isHugeEntropy ? 4 : isPalette ? 8 : isSmall ? 6 : 5,
+    maxDepthBT4: isHugeEntropy ? 16 : isSmall ? 36 : 24,
+    maxChainHC3: isHugeEntropy ? 6 : isSmall ? 12 : 8,
+    globalIters: 1,
+    blockIters: isHugeEntropy ? 2 : isPalette ? 5 : isSmall ? 4 : 3,
     basins: 2,
-    twoPassSplit: isSmall,
+    globalBasin: preferLitBasin ? 0 : 1,
+    twoPassSplit: false,
   });
   const zlibStream = wrapZlib(c.raw, defBytes);
   const pngOpt = encodePng(width, height, c.form, zlibStream);
