@@ -548,7 +548,7 @@ function compileWasmModule() {
       });
     });
 
-    // 3b. HC3: ALWAYS insert into HEAD3 so later positions never miss 3-byte matches; skip search only when bestDist[4] <= bpp!
+    // 3b. HC3: ALWAYS insert into HEAD3; skip search only when bestDist[4] <= bpp!
     f0.get(h3).i32c(2).shl().loadI32(OFF_HEAD3).set(cur);
     f0.get(i).i32c(65535).and().i32c(2).shl()
       .get(cur).storeI32(OFF_PREV3);
