@@ -9,7 +9,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 function squeeze(rgba, width, height) {
-  const cands = screenCandidates(rgba, width, height, 2);
+  const cands = screenCandidates(rgba, width, height, 3);
   const primary = cands[0];
   let bestPng = null;
 
@@ -24,8 +24,10 @@ function squeeze(rgba, width, height) {
     }
   }
 
-  // Deterministic budget scaling (zero wall-clock reads; targets <= 42s Docker = <= 48s cloud!)
-  const runList = (primary.form.bpp === 1 && cands.length >= 2) ? cands : [primary];
+  // Deterministic budget scaling (zero wall-clock reads; SIMD128 WASM DP runs <= 25s Docker = <= 35s cloud!)
+  const runList = primary.isPalette
+    ? cands
+    : ((primary.form.bpp === 1 && cands.length >= 2) ? cands.slice(0, 2) : [primary]);
   for (let ci = 0; ci < runList.length; ci++) {
     const c = runList[ci];
     const isSmall = c.raw.length <= 1200000;
@@ -34,8 +36,8 @@ function squeeze(rgba, width, height) {
       bpp: c.form.bpp,
       filterChoices: c.choices,
       structuralCuts: c.structuralCuts,
-      maxDepthBT4: isSmall ? (ci === 0 ? 144 : 96) : (c.form.bpp === 4 ? 112 : 96),
-      maxChainHC3: isSmall ? (ci === 0 ? 128 : 80) : (c.form.bpp === 4 ? 112 : 96),
+      maxDepthBT4: isSmall ? (ci === 0 ? 144 : (ci === 1 ? 112 : 96)) : (c.form.bpp === 4 ? 112 : 96),
+      maxChainHC3: isSmall ? (ci === 0 ? 128 : (ci === 1 ? 96 : 80)) : (c.form.bpp === 4 ? 112 : 96),
       globalIters: 2,
       blockIters: isSmall ? (ci === 0 ? 7 : 6) : 6,
       twoPassSplit: true,

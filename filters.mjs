@@ -393,39 +393,63 @@ function scoreBandZlib(buf, dict, level = 6, useFiltered = false) {
   return sz;
 }
 
+function scoreBandOneStrat(buf, dict, level, useFiltOnly) {
+  const opts = useFiltOnly
+    ? (dict ? { level, memLevel: 8, strategy: constants.Z_FILTERED, dictionary: dict } : { level, memLevel: 8, strategy: constants.Z_FILTERED })
+    : (dict ? { level, memLevel: 8, dictionary: dict } : { level, memLevel: 8 });
+  return deflateRawSync(buf, opts).length;
+}
+
 function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level = 6, useFiltered = false, reverse = false, crossFiltered = false) {
   const B = bandCuts.length - 1;
   const costMat = new Float64Array(B * 25);
   const totalBytes = height * rowLen;
+  const prevComp = new Uint8Array(5).fill(1);
+  const sameSz = new Float64Array(5);
+  const sameFilt = new Uint8Array(5);
   for (let bi = 0; bi < B; bi++) {
     const b = reverse ? (B - 1 - bi) : bi;
     const y0 = bandCuts[b], y1 = bandCuts[b + 1];
     const s = y0 * rowLen, e = y1 * rowLen;
     if (bi === 0) {
+      let min0 = 1e18;
       for (let t = 0; t < 5; t++) {
         const sz = scoreBandZlib(all[t].subarray(s, e), undefined, level, useFiltered);
+        sameSz[t] = sz;
+        if (sz < min0) min0 = sz;
         for (let pt = 0; pt < 5; pt++) costMat[pt * 5 + t] = sz;
       }
+      for (let t = 0; t < 5; t++) prevComp[t] = sameSz[t] <= min0 * 1.055 + 48 ? 1 : 0;
       continue;
     }
     const ps = reverse ? e : Math.max(0, s - 32768);
     const pe = reverse ? Math.min(totalBytes, e + 32768) : s;
-    const sameSz = new Float64Array(5);
     let minSame = 1e18;
     for (let t = 0; t < 5; t++) {
-      sameSz[t] = scoreBandZlib(all[t].subarray(s, e), all[t].subarray(ps, pe), level, useFiltered);
-      if (sameSz[t] < minSame) minSame = sameSz[t];
-      costMat[bi * 25 + t * 5 + t] = sameSz[t];
+      const sub = all[t].subarray(s, e);
+      const dict = all[t].subarray(ps, pe);
+      const sz0 = scoreBandOneStrat(sub, dict, level, false);
+      let sz = sz0, wf = 0;
+      if (useFiltered) {
+        const sz1 = scoreBandOneStrat(sub, dict, level, true);
+        if (sz1 < sz) { sz = sz1; wf = 1; }
+      }
+      sameSz[t] = sz;
+      sameFilt[t] = wf;
+      if (sz < minSame) minSame = sz;
+      costMat[bi * 25 + t * 5 + t] = sz;
     }
     for (let t = 0; t < 5; t++) {
       const competitive = sameSz[t] <= minSame * 1.045 + 32;
+      const useF = crossFiltered && sameFilt[t] === 1;
       for (let pt = 0; pt < 5; pt++) {
         if (pt === t) continue;
-        costMat[bi * 25 + pt * 5 + t] = competitive
-          ? scoreBandZlib(all[t].subarray(s, e), all[pt].subarray(ps, pe), level, crossFiltered)
+        costMat[bi * 25 + pt * 5 + t] = (competitive && prevComp[pt])
+          ? scoreBandOneStrat(all[t].subarray(s, e), all[pt].subarray(ps, pe), level, useF)
           : sameSz[t] + 10000;
       }
     }
+    for (let t = 0; t < 5; t++) prevComp[t] = sameSz[t] <= minSame * 1.055 + 48 ? 1 : 0;
   }
 
   const out = [];
@@ -529,7 +553,7 @@ function marginalSnapTransitions(all, baseChoices, height, rowLen, level = 6) {
   const choices = new Uint8Array(baseChoices);
   const trans = [];
   for (let y = 1; y < height; y++) if (choices[y] !== choices[y - 1]) trans.push(y);
-  if (trans.length === 0 || trans.length > 72) return { choices, raw: assembleRows(all, choices, height, rowLen) };
+  if (trans.length === 0 || trans.length > 36) return { choices, raw: assembleRows(all, choices, height, rowLen) };
   for (let idx = 0; idx < trans.length; idx++) {
     const ty = trans[idx], fL = choices[ty - 1], fR = choices[ty];
     const lo = Math.max((idx > 0 ? trans[idx - 1] : 0) + 1, ty - 10);
