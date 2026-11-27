@@ -24,8 +24,8 @@ function squeeze(rgba, width, height) {
     }
   }
 
-  // Deterministic budget scaling (zero wall-clock reads; targets <= 24s local Docker = <= 35s cloud!)
-  const runList = (primary.isPalette && cands.length >= 2) ? cands : [primary];
+  // Deterministic budget scaling (zero wall-clock reads; targets <= 42s Docker = <= 48s cloud!)
+  const runList = (primary.form.bpp === 1 && cands.length >= 2) ? cands : [primary];
   for (let ci = 0; ci < runList.length; ci++) {
     const c = runList[ci];
     const isSmall = c.raw.length <= 1200000;
@@ -34,10 +34,10 @@ function squeeze(rgba, width, height) {
       bpp: c.form.bpp,
       filterChoices: c.choices,
       structuralCuts: c.structuralCuts,
-      maxDepthBT4: isSmall ? 50 : 32,
-      maxChainHC3: isSmall ? 38 : 20,
+      maxDepthBT4: isSmall ? (ci === 0 ? 144 : 96) : (c.form.bpp === 4 ? 112 : 96),
+      maxChainHC3: isSmall ? (ci === 0 ? 128 : 80) : (c.form.bpp === 4 ? 112 : 96),
       globalIters: 2,
-      blockIters: isSmall ? 6 : 5,
+      blockIters: isSmall ? (ci === 0 ? 7 : 6) : 6,
       twoPassSplit: true,
     });
     const zlibStream = wrapZlib(c.raw, defBytes);

@@ -393,33 +393,36 @@ function scoreBandZlib(buf, dict, level = 6, useFiltered = false) {
   return sz;
 }
 
-function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level = 6, useFiltered = false) {
+function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level = 6, useFiltered = false, reverse = false, crossFiltered = false) {
   const B = bandCuts.length - 1;
   const costMat = new Float64Array(B * 25);
-  for (let b = 0; b < B; b++) {
+  const totalBytes = height * rowLen;
+  for (let bi = 0; bi < B; bi++) {
+    const b = reverse ? (B - 1 - bi) : bi;
     const y0 = bandCuts[b], y1 = bandCuts[b + 1];
     const s = y0 * rowLen, e = y1 * rowLen;
-    if (b === 0) {
+    if (bi === 0) {
       for (let t = 0; t < 5; t++) {
         const sz = scoreBandZlib(all[t].subarray(s, e), undefined, level, useFiltered);
         for (let pt = 0; pt < 5; pt++) costMat[pt * 5 + t] = sz;
       }
       continue;
     }
-    const ps = Math.max(0, s - 32768);
+    const ps = reverse ? e : Math.max(0, s - 32768);
+    const pe = reverse ? Math.min(totalBytes, e + 32768) : s;
     const sameSz = new Float64Array(5);
     let minSame = 1e18;
     for (let t = 0; t < 5; t++) {
-      sameSz[t] = scoreBandZlib(all[t].subarray(s, e), all[t].subarray(ps, s), level, useFiltered);
+      sameSz[t] = scoreBandZlib(all[t].subarray(s, e), all[t].subarray(ps, pe), level, useFiltered);
       if (sameSz[t] < minSame) minSame = sameSz[t];
-      costMat[b * 25 + t * 5 + t] = sameSz[t];
+      costMat[bi * 25 + t * 5 + t] = sameSz[t];
     }
     for (let t = 0; t < 5; t++) {
       const competitive = sameSz[t] <= minSame * 1.045 + 32;
       for (let pt = 0; pt < 5; pt++) {
         if (pt === t) continue;
-        costMat[b * 25 + pt * 5 + t] = competitive
-          ? scoreBandZlib(all[t].subarray(s, e), all[pt].subarray(ps, s), level, useFiltered)
+        costMat[bi * 25 + pt * 5 + t] = competitive
+          ? scoreBandZlib(all[t].subarray(s, e), all[pt].subarray(ps, pe), level, crossFiltered)
           : sameSz[t] + 10000;
       }
     }
@@ -432,8 +435,8 @@ function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level
 
   for (const pen of penalties) {
     for (let t = 0; t < 5; t++) dp[t] = costMat[t];
-    for (let b = 1; b < B; b++) {
-      const base = b * 25;
+    for (let bi = 1; bi < B; bi++) {
+      const base = bi * 25;
       for (let t = 0; t < 5; t++) {
         let bestV = 1e18, bestP = 0;
         for (let pt = 0; pt < 5; pt++) {
@@ -441,21 +444,124 @@ function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level
           if (v < bestV) { bestV = v; bestP = pt; }
         }
         nextDp[t] = bestV;
-        back[b * 5 + t] = bestP;
+        back[bi * 5 + t] = bestP;
       }
       dp.set(nextDp);
     }
     let bt = 0;
     for (let t = 1; t < 5; t++) if (dp[t] < dp[bt]) bt = t;
     const choices = new Uint8Array(height);
-    for (let b = B - 1; b >= 0; b--) {
+    for (let bi = B - 1; bi >= 0; bi--) {
+      const b = reverse ? (B - 1 - bi) : bi;
       const y0 = bandCuts[b], y1 = bandCuts[b + 1];
       for (let y = y0; y < y1; y++) choices[y] = bt;
-      bt = back[b * 5 + bt];
+      bt = back[bi * 5 + bt];
     }
     out.push({ pen, choices, raw: assembleRows(all, choices, height, rowLen) });
   }
   return out;
+}
+
+// Header-bias-free Marginal-Cost Viterbi for 1-bpp greyscale:
+// cost(pt -> t on band b) = deflate(prevCtx[pt] + band[t]) - deflate(prevCtx[pt])
+function marginalViterbiBand(all, height, rowLen, bandCuts, ctxRows = 19, level = 5, pen = 0) {
+  const B = bandCuts.length - 1;
+  const costMat = new Float64Array(B * 25);
+  const sc = (buf) => deflateRawSync(buf, { level, memLevel: 8 }).length;
+  for (let b = 0; b < B; b++) {
+    const y0 = bandCuts[b], y1 = bandCuts[b + 1];
+    const s = y0 * rowLen, e = y1 * rowLen;
+    if (b === 0) {
+      for (let t = 0; t < 5; t++) {
+        const sz = sc(all[t].subarray(s, e));
+        for (let pt = 0; pt < 5; pt++) costMat[pt * 5 + t] = sz;
+      }
+      continue;
+    }
+    const ps = Math.max(0, (y0 - ctxRows) * rowLen);
+    const pLen = s - ps, bLen = e - s;
+    const baseP = new Float64Array(5);
+    const sameM = new Float64Array(5);
+    let minSame = 1e18;
+    for (let pt = 0; pt < 5; pt++) {
+      baseP[pt] = sc(all[pt].subarray(ps, s));
+      sameM[pt] = sc(all[pt].subarray(ps, e)) - baseP[pt];
+      if (sameM[pt] < minSame) minSame = sameM[pt];
+      costMat[b * 25 + pt * 5 + pt] = sameM[pt];
+    }
+    const tmp = new Uint8Array(pLen + bLen);
+    for (let pt = 0; pt < 5; pt++) {
+      tmp.set(all[pt].subarray(ps, s), 0);
+      for (let t = 0; t < 5; t++) {
+        if (pt === t) continue;
+        if (sameM[t] > minSame * 1.07 + 20) { costMat[b * 25 + pt * 5 + t] = sameM[t] + 10000; continue; }
+        tmp.set(all[t].subarray(s, e), pLen);
+        costMat[b * 25 + pt * 5 + t] = sc(tmp) - baseP[pt];
+      }
+    }
+  }
+  const dp = new Float64Array(5), nextDp = new Float64Array(5), back = new Uint8Array(B * 5);
+  for (let t = 0; t < 5; t++) dp[t] = costMat[t];
+  for (let b = 1; b < B; b++) {
+    const base = b * 25;
+    for (let t = 0; t < 5; t++) {
+      let bestV = 1e18, bestP = 0;
+      for (let pt = 0; pt < 5; pt++) {
+        const v = dp[pt] + costMat[base + pt * 5 + t] + (pt !== t ? pen : 0);
+        if (v < bestV) { bestV = v; bestP = pt; }
+      }
+      nextDp[t] = bestV;
+      back[b * 5 + t] = bestP;
+    }
+    dp.set(nextDp);
+  }
+  let bt = 0;
+  for (let t = 1; t < 5; t++) if (dp[t] < dp[bt]) bt = t;
+  const choices = new Uint8Array(height);
+  for (let b = B - 1; b >= 0; b--) {
+    for (let y = bandCuts[b]; y < bandCuts[b + 1]; y++) choices[y] = bt;
+    bt = back[b * 5 + bt];
+  }
+  return { choices, raw: assembleRows(all, choices, height, rowLen) };
+}
+
+function marginalSnapTransitions(all, baseChoices, height, rowLen, level = 6) {
+  const choices = new Uint8Array(baseChoices);
+  const trans = [];
+  for (let y = 1; y < height; y++) if (choices[y] !== choices[y - 1]) trans.push(y);
+  if (trans.length === 0 || trans.length > 72) return { choices, raw: assembleRows(all, choices, height, rowLen) };
+  for (let idx = 0; idx < trans.length; idx++) {
+    const ty = trans[idx], fL = choices[ty - 1], fR = choices[ty];
+    const lo = Math.max((idx > 0 ? trans[idx - 1] : 0) + 1, ty - 10);
+    const hi = Math.min((idx + 1 < trans.length ? trans[idx + 1] : height) - 1, ty + 10);
+    if (lo >= hi) continue;
+    const ws = Math.max(0, lo - 16), we = Math.min(height, hi + 16);
+    const tmp = new Uint8Array((we - ws) * rowLen);
+    const evalCut = (cutY) => {
+      for (let y = ws; y < we; y++) {
+        const ft = y < lo ? choices[y] : (y >= hi ? choices[y] : (y < cutY ? fL : fR));
+        tmp.set(all[ft].subarray(y * rowLen, (y + 1) * rowLen), (y - ws) * rowLen);
+      }
+      return deflateRawSync(tmp, { level, memLevel: 8 }).length;
+    };
+    let bestY = ty, bestSz = evalCut(ty);
+    for (let c = lo; c <= hi; c += 2) {
+      if (c === ty) continue;
+      const sz = evalCut(c);
+      if (sz < bestSz) { bestSz = sz; bestY = c; }
+    }
+    for (let c = Math.max(lo, bestY - 1); c <= Math.min(hi, bestY + 1); c++) {
+      if (c === bestY) continue;
+      const sz = evalCut(c);
+      if (sz < bestSz) { bestSz = sz; bestY = c; }
+    }
+    if (bestY !== ty) {
+      trans[idx] = bestY;
+      const fillF = bestY > ty ? fL : fR;
+      for (let y = Math.min(ty, bestY); y < Math.max(ty, bestY); y++) choices[y] = fillF;
+    }
+  }
+  return { choices, raw: assembleRows(all, choices, height, rowLen) };
 }
 
 function greedyBandWithZeroUp(all, height, rowLen, bandCuts, isZeroUp, level = 6, useFiltered = false) {
@@ -631,7 +737,7 @@ function multiBlockL6Score(raw, choices, height, rowLen, overhead, isPalette, bp
   if (segTrans <= 0 || segTrans > 24) return { score: mono, monoL6: mono };
 
   const unsplitTrans = Math.max(0, rawTrans - segTrans);
-  let seg = 6 + overhead + segTrans * (bpp === 1 ? 55 : 4) + unsplitTrans * (bpp === 1 ? 20 : 3);
+  let seg = 6 + overhead + segTrans * (bpp === 1 ? 10 : 4) + unsplitTrans * (bpp === 1 ? 8 : 3);
   for (let b = 0; b < cuts.length - 1; b++) {
     const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen;
     const dict = s > 0 ? raw.subarray(Math.max(0, s - 32768), s) : undefined;
@@ -692,6 +798,8 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       if (t === 0 && zeroCount > 0 && isPalette) {
         const sel4 = smartSelectiveUp(ch, isZeroUp, rowTrans, 4);
         evalCandidate('fix0+selUp4', assembleRows(all, sel4, height, rowLen), sel4, 'sel-up', true);
+        const sel3 = smartSelectiveUp(ch, isZeroUp, rowTrans, 3);
+        evalCandidate('fix0+selUp3', assembleRows(all, sel3, height, rowLen), sel3, 'sel-up', true);
         const sel1 = smartSelectiveUp(ch, isZeroUp, rowTrans, 1);
         evalCandidate('fix0+selUp1', assembleRows(all, sel1, height, rowLen), sel1, 'sel-up', true);
         const up1 = smartExactUp(ch, isZeroUp, 1);
@@ -711,19 +819,38 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', true);
     }
 
-    // 3. Multi-Penalty 5x5 Context-Viterbi DP at L6 (non-palette images; L6 with uf=false saves 1051B on i006 & 488B on i002 in 0.4-0.5s!)
+    // 3. Multi-Penalty 5x5 Context-Viterbi DP:
+    //    - bpp > 1: Bidirectional L5/Z_FILTERED 10-row Viterbi (vf10 + vb10) -> beats struct Viterbi on all 4 ct2/ct6 themes!
+    //    - bpp == 1: Marginal-Cost 8-row Viterbi + Marginal L6 Snap + 1-row L4 Hysteresis + Structural Viterbi
     if (!isPalette) {
-      const pens = [0, 12, 32, 80, 180];
-      const vitLvl = form.bpp === 4 ? 5 : 6;
-      const vsList = viterbiBandMultiPenalty(all, height, rowLen, structBandCuts, pens, vitLvl, useFiltBand);
-      for (const v of vsList) {
-        evalCandidate(`vs-p${v.pen}`, v.raw, v.choices, 'vstruct', v.pen <= 80);
-      }
+      if (form.bpp > 1) {
+        const cuts10 = [];
+        for (let y = 0; y < height; y += 10) cuts10.push(y);
+        cuts10.push(height);
+        const b10Lvl = form.bpp === 4 ? 5 : 6;
+        const crossF = form.bpp === 3;
+        const vf10 = viterbiBandMultiPenalty(all, height, rowLen, cuts10, [0, 16], b10Lvl, true, false, crossF);
+        for (const v of vf10) {
+          const it = evalCandidate(`vf10-p${v.pen}`, v.raw, v.choices, 'vf10', true);
+          if (it) it.useFilt = true;
+        }
+        const vb10 = viterbiBandMultiPenalty(all, height, rowLen, cuts10, [0], b10Lvl, true, true, crossF);
+        for (const v of vb10) {
+          const it = evalCandidate(`vb10-p${v.pen}`, v.raw, v.choices, 'vb10', true);
+          if (it) it.useFilt = true;
+        }
+      } else {
+        // 1-bpp greyscale: Header-bias-free Marginal-Cost 8-row Viterbi + Marginal L6 Snap
+        const cuts8 = [];
+        for (let y = 0; y < height; y += 8) cuts8.push(y);
+        cuts8.push(height);
+        const mb8 = marginalViterbiBand(all, height, rowLen, cuts8, 19, 5, 0);
+        const mb8s = marginalSnapTransitions(all, mb8.choices, height, rowLen, 6);
+        evalCandidate('marg8+ms6', mb8s.raw, mb8s.choices, 'marg8', true);
 
-      // Fine 1-row incremental L4 search (useFilt=false: 11x faster & +1,671 pts better on i004!)
-      if (form.bpp === 1) {
-        const r1p3 = incRowZlib(all, height, rowLen, 1, 4, 3, 32768, false);
-        evalCandidate('row1-p3', r1p3.raw, r1p3.choices, 'row1', true);
+        // Fine 1-row incremental L4 hysteresis search (p2 for smooth photo/gradient greyscale)
+        const r1p2 = incRowZlib(all, height, rowLen, 1, 4, 2, 32768, false);
+        evalCandidate('row1-p2', r1p2.raw, r1p2.choices, 'row1', true);
       }
     }
   }
@@ -745,11 +872,17 @@ export function screenCandidates(rgba, width, height, topK = 1) {
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
 
-  // Bidirectional 1-row Boundary Snap on the SINGLE best multi-block non-fixed winner (bpp > 1 only: bpp=1 structBandCuts are exact!)
-  for (let i = 0; i < topPool.length; i++) {
+  // Bidirectional 1-row Boundary Snap on top 1..2 distinct multi-block winners (bpp > 1)
+  let snappedCnt = 0;
+  const snapFam = new Set();
+  for (let i = 0; i < topPool.length && snappedCnt < 2; i++) {
     const r = topPool[i];
-    if (r.form.bpp === 1 || r.family.endsWith('/fixed') || r.family.endsWith('/row1') || r.family.endsWith('/sel-up')) continue;
-    const snap = snapTransitionsWide(r.all, r.choices, height, r.rowLen, r.useFilt, 4);
+    if (r.form.bpp === 1 || r.family.endsWith('/fixed') || r.family.endsWith('/row1') || r.family.endsWith('/sel-up') || r.family.endsWith('/marg8')) continue;
+    if (snapFam.has(r.family)) continue;
+    if (snappedCnt > 0 && r.l9Total > topPool[0].l9Total * 1.004) break;
+    snapFam.add(r.family);
+    snappedCnt++;
+    const snap = snapTransitionsWide(r.all, r.choices, height, r.rowLen, r.form.bpp === 3 && r.useFilt, 5);
     const { score, monoL6 } = multiBlockL6Score(snap.raw, snap.choices, height, r.rowLen, r.overhead, r.isPalette, r.form.bpp, r.useFilt);
     topPool.push({
       ...r,
@@ -760,7 +893,6 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       l9Total: Math.round(score),
       monoL9: monoL6,
     });
-    break;
   }
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);

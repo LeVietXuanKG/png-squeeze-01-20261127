@@ -310,7 +310,63 @@ function buildDynamicInfoForFreqs(treeLitFreq, treeDistFreq, realLitFreq, realDi
   return { totalBits: 3 + hdr.bits + dataBits, litLen, distLen, numLit, numDist, hdr };
 }
 
-export function exactDynamicBlockInfo(litFreq, distFreq, extraBitsTotal, tryRleSmooth = true) {
+function kraftRepairDynamic(baseInfo, realLitFreq, realDistFreq, extraBitsTotal) {
+  const litLen = new Uint8Array(baseInfo.litLen);
+  const distLen = new Uint8Array(baseInfo.distLen);
+  let best = baseInfo;
+  const numLit = best.numLit;
+  const numDist = best.numDist;
+
+  const evalCand = () => {
+    let nL = 286;
+    while (nL > 257 && litLen[nL - 1] === 0) nL--;
+    let nD = 30;
+    while (nD > 1 && distLen[nD - 1] === 0) nD--;
+    const hdr = encodeCodeLengthsOptimal(litLen, nL, distLen, nD);
+    let dataBits = extraBitsTotal;
+    for (let i = 0; i < nL; i++) if (realLitFreq[i] > 0) dataBits += realLitFreq[i] * litLen[i];
+    for (let i = 0; i < nD; i++) if (realDistFreq[i] > 0) dataBits += realDistFreq[i] * distLen[i];
+    return { totalBits: 3 + hdr.bits + dataBits, litLen: new Uint8Array(litLen), distLen: new Uint8Array(distLen), numLit: nL, numDist: nD, hdr };
+  };
+
+  // Kraft-preserving 1-for-1 code-length swaps on litLen to create/extend RLE-16 runs
+  for (let pass = 0; pass < 2; pass++) {
+    let improved = false;
+    for (let i = 1; i < numLit - 1; i++) {
+      const cur = litLen[i];
+      if (cur === 0) continue;
+      const t0 = litLen[i - 1];
+      const t1 = litLen[i + 1];
+      const cands = [];
+      if (t0 > 0 && t0 !== cur && Math.abs(t0 - cur) <= 2) cands.push(t0);
+      if (t1 > 0 && t1 !== cur && t1 !== t0 && Math.abs(t1 - cur) <= 2) cands.push(t1);
+      for (let ci = 0; ci < cands.length; ci++) {
+        const tgt = cands[ci];
+        let bestJ = -1, bestPen = 20;
+        for (let j = 0; j < numLit; j++) {
+          if (j === i || litLen[j] !== tgt) continue;
+          const pen = (tgt - cur) * (realLitFreq[i] - realLitFreq[j]);
+          if (pen < bestPen) {
+            const breaksRun = j > 0 && litLen[j - 1] === tgt && j + 1 < numLit && litLen[j + 1] === tgt;
+            if (!breaksRun || pen <= 4) { bestPen = pen; bestJ = j; }
+          }
+        }
+        if (bestJ >= 0) {
+          litLen[i] = tgt;
+          litLen[bestJ] = cur;
+          const cand = evalCand();
+          if (cand.totalBits < best.totalBits) { best = cand; improved = true; break; }
+          litLen[i] = cur;
+          litLen[bestJ] = tgt;
+        }
+      }
+    }
+    if (!improved) break;
+  }
+  return best;
+}
+
+export function exactDynamicBlockInfo(litFreq, distFreq, extraBitsTotal, tryRleSmooth = true, doKraftRepair = false) {
   litFreq[256] = 1;
   let best = buildDynamicInfoForFreqs(litFreq, distFreq, litFreq, distFreq, extraBitsTotal);
   if (!tryRleSmooth) return best;
@@ -323,7 +379,7 @@ export function exactDynamicBlockInfo(litFreq, distFreq, extraBitsTotal, tryRleS
   if (c2 && c2.totalBits < best.totalBits) best = c2;
   const c3 = buildDynamicInfoForFreqs(litFreq, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
   if (c3 && c3.totalBits < best.totalBits) best = c3;
-  return best;
+  return doKraftRepair ? kraftRepairDynamic(best, litFreq, distFreq, extraBitsTotal) : best;
 }
 
 const FAST_LIT_LEN = new Uint8Array(286);
@@ -456,7 +512,7 @@ function initBasinCosts(basin, rawCounts, logRaw, litCost, distCost) {
   }
 }
 
-function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList = [0, 1, 3], warm = null) {
+function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList = [0, 1, 3], warm = null, pureSmooth = false) {
   const litCost = new Float32Array(286);
   const distCost = new Float32Array(30);
   const accL = new Float64Array(286);
@@ -469,10 +525,11 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
   let winBasin = basinList[0];
   let bestLf = null;
   let bestDf = null;
+  let bestExtra = 0;
 
   const evalIter = (basin) => {
     const { count, extraBits } = runParseStatsOnly(core, start, end, litCost, distCost);
-    const dyn = exactDynamicBlockInfo(core.litFreq, core.distFreq, extraBits, true);
+    const dyn = exactDynamicBlockInfo(core.litFreq, core.distFreq, extraBits, true, false);
     const fixBits = fixedBlockBits(core.litFreq, core.distFreq, extraBits);
     const curBits = Math.min(dyn.totalBits, fixBits);
     if (curBits < bestBits) {
@@ -483,6 +540,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
       winBasin = basin;
       bestLf = new Uint32Array(core.litFreq);
       bestDf = new Uint32Array(core.distFreq);
+      bestExtra = extraBits;
     }
     return { curBits, dyn };
   };
@@ -491,6 +549,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
     accL.set(initLf);
     accD.set(initDf);
     let bBest = initDyn.totalBits;
+    let bBestDyn = initDyn;
     let lastDyn = initDyn;
     let stag = 0;
     const hufStart = Math.max(1, remIters - 2);
@@ -500,28 +559,36 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
         for (let i = 0; i < 286; i++) tl += accL[i];
         for (let i = 0; i < 30; i++) td += accD[i];
         const lL = Math.log2(tl), lD = Math.log2(Math.max(1, td));
-        const hw = it === 0 ? 0.0 : it === 1 ? 0.35 : 0.68;
-        for (let i = 0; i < 286; i++) {
-          const ent = accL[i] > 0 ? lL - Math.log2(accL[i]) : lL + 2.0;
-          const huf = lastDyn.litLen[i] > 0 ? lastDyn.litLen[i] : 16;
-          litCost[i] = (1 - hw) * ent + hw * huf;
-        }
-        for (let i = 0; i < 30; i++) {
-          const ent = accD[i] > 0 ? lD - Math.log2(accD[i]) : lD + 2.0;
-          const huf = lastDyn.distLen[i] > 0 ? lastDyn.distLen[i] : 16;
-          distCost[i] = (1 - hw) * ent + hw * huf;
+        if (pureSmooth) {
+          // Pure Zopfli-Clean smooth-entropy EMA for 4-channel RGBA streams (avoids early Huffman locking!)
+          for (let i = 0; i < 286; i++) litCost[i] = accL[i] > 0 ? lL - Math.log2(accL[i]) : lL;
+          for (let i = 0; i < 30; i++) distCost[i] = accD[i] > 0 ? lD - Math.log2(accD[i]) : lD;
+        } else {
+          const hw = it === 0 ? 0.0 : it === 1 ? 0.35 : 0.68;
+          for (let i = 0; i < 286; i++) {
+            const ent = accL[i] > 0 ? lL - Math.log2(accL[i]) : lL + 2.0;
+            const huf = lastDyn.litLen[i] > 0 ? lastDyn.litLen[i] : 16;
+            litCost[i] = (1 - hw) * ent + hw * huf;
+          }
+          for (let i = 0; i < 30; i++) {
+            const ent = accD[i] > 0 ? lD - Math.log2(accD[i]) : lD + 2.0;
+            const huf = lastDyn.distLen[i] > 0 ? lastDyn.distLen[i] : 16;
+            distCost[i] = (1 - hw) * ent + hw * huf;
+          }
         }
       } else {
-        // Pure zero-noise exact Huffman convergence pass!
-        for (let i = 0; i < 286; i++) litCost[i] = lastDyn.litLen[i] > 0 ? lastDyn.litLen[i] : 16;
-        for (let i = 0; i < 30; i++) distCost[i] = lastDyn.distLen[i] > 0 ? lastDyn.distLen[i] : 16;
+        // Pure zero-noise exact Huffman convergence seeded from bestDyn on first polish pass!
+        const ref = it === hufStart ? bBestDyn : lastDyn;
+        const uPen = pureSmooth ? 15.5 : 16;
+        for (let i = 0; i < 286; i++) litCost[i] = ref.litLen[i] > 0 ? ref.litLen[i] : uPen;
+        for (let i = 0; i < 30; i++) distCost[i] = ref.distLen[i] > 0 ? ref.distLen[i] : uPen;
       }
       const { curBits, dyn } = evalIter(basin);
       lastDyn = dyn;
-      const w = curBits < bBest ? 0.65 : 0.45;
+      const w = pureSmooth ? 0.5 : (curBits < bBest ? 0.65 : 0.45);
       for (let i = 0; i < 286; i++) accL[i] = (1 - w) * accL[i] + w * core.litFreq[i];
       for (let i = 0; i < 30; i++) accD[i] = (1 - w) * accD[i] + w * core.distFreq[i];
-      if (curBits < bBest) { bBest = curBits; stag = 0; }
+      if (curBits < bBest) { bBest = curBits; bBestDyn = dyn; stag = 0; }
       else { stag++; if (stag >= 2 && it >= hufStart) break; }
     }
     return bBest;
@@ -567,6 +634,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
     bits: bestBits,
     tokens: bestTokens,
     info: bestInfo,
+    extra: bestExtra,
     warm: bestInfo ? { basin: winBasin, dyn: bestInfo, lf: bestLf, df: bestDf } : null,
   };
 }
@@ -929,7 +997,7 @@ function writeBlock(bw, data, block, isFinal) {
   bw.writeBits(litCodes[256], litLen[256]);
 }
 
-function mergeAdjacentBlocks(core, data, blocks, mergeIters) {
+function mergeAdjacentBlocks(core, data, blocks, mergeIters, pureSmooth = false) {
   let totalBits = 0;
   for (const b of blocks) totalBits += b.bits;
   const lf = new Uint32Array(286);
@@ -957,7 +1025,7 @@ function mergeAdjacentBlocks(core, data, blocks, mergeIters) {
     }
     if (tryMerge) {
       const donor = (a.end - a.start >= c.end - c.start ? a : c);
-      const mBlk = iterateOptimalBlock(core, data, a.start, c.end, mergeIters, [1], donor.warm);
+      const mBlk = iterateOptimalBlock(core, data, a.start, c.end, mergeIters, [1], donor.warm, pureSmooth);
       if (mBlk.bits <= combBits) {
         totalBits = totalBits - combBits + mBlk.bits;
         blocks.splice(b, 2, mBlk);
@@ -993,9 +1061,10 @@ export function deflateOptimal(data, {
   twoPassSplit = true,
 } = {}) {
   const isSmall = data.length <= 1200000;
+  const pureSmooth = bpp === 4;
   const { core } = loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3);
   // Always use Basin 1 for Pass-1 global tokenization (never literal-heavy Basin 0!)
-  const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, [1], null);
+  const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, [1], null, pureSmooth);
 
   let bestBlocks = [single];
   let bestTotalBits = single.bits;
@@ -1007,9 +1076,9 @@ export function deflateOptimal(data, {
       for (let b = 0; b < splits1.length - 1; b++) {
         const sB = splits1[b], eB = splits1[b + 1];
         const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall);
-        splitBlocks.push(iterateOptimalBlock(core, data, sB, eB, blockIters, bList, null));
+        splitBlocks.push(iterateOptimalBlock(core, data, sB, eB, blockIters, bList, null, pureSmooth));
       }
-      const m1 = mergeAdjacentBlocks(core, data, splitBlocks, 2);
+      const m1 = mergeAdjacentBlocks(core, data, splitBlocks, 2, pureSmooth);
       if (m1.totalBits < bestTotalBits) {
         bestTotalBits = m1.totalBits;
         bestBlocks = m1.blocks;
@@ -1043,16 +1112,29 @@ export function deflateOptimal(data, {
                 }
                 const useWarm = donor && bestOvl >= (eB - sB) * 0.55;
                 const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall);
-                blocks2.push(iterateOptimalBlock(core, data, sB, eB, useWarm ? 2 : Math.max(3, blockIters - 1), bList, useWarm ? donor.warm : null));
+                blocks2.push(iterateOptimalBlock(core, data, sB, eB, useWarm ? 2 : Math.max(3, blockIters - 1), bList, useWarm ? donor.warm : null, pureSmooth));
               }
             }
-            const m2 = mergeAdjacentBlocks(core, data, blocks2, 2);
+            const m2 = mergeAdjacentBlocks(core, data, blocks2, 2, pureSmooth);
             if (m2.totalBits < bestTotalBits) {
               bestTotalBits = m2.totalBits;
               bestBlocks = m2.blocks;
             }
           }
         }
+      }
+    }
+  }
+
+  // Apply zero-cost Kraft-Preserving RLE Repair ONCE on each final winning dynamic block!
+  for (let i = 0; i < bestBlocks.length; i++) {
+    const blk = bestBlocks[i];
+    if (blk.mode === 'dynamic' && blk.info && blk.warm) {
+      const rep = kraftRepairDynamic(blk.info, blk.warm.lf, blk.warm.df, blk.extra);
+      if (rep.totalBits < blk.bits) {
+        bestTotalBits -= (blk.bits - rep.totalBits);
+        blk.info = rep;
+        blk.bits = rep.totalBits;
       }
     }
   }
