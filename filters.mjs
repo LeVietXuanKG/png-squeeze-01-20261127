@@ -651,15 +651,16 @@ function snapTransitionsWide(all, baseChoices, height, rowLen, useFiltOnly = fal
   for (let y = 1; y < height; y++) if (choices[y] !== choices[y - 1]) trans.push(y);
   if (trans.length === 0 || trans.length > 72) return { choices, raw };
 
-  const effSnapLvl = trans.length > 20 ? Math.min(snapLevel, 4) : snapLevel;
+  const effSnapLvl = trans.length > 24 ? Math.min(snapLevel, 4) : snapLevel;
+  const radius = trans.length > 24 ? 8 : 6;
   for (let idx = 0; idx < trans.length; idx++) {
     const ty = trans[idx];
     const fL = choices[ty - 1];
     const fR = choices[ty];
     const prevT = idx > 0 ? trans[idx - 1] : 0;
     const nextT = idx + 1 < trans.length ? trans[idx + 1] : height;
-    const lo = Math.max(prevT + 1, ty - 6);
-    const hi = Math.min(nextT - 1, ty + 6);
+    const lo = Math.max(prevT + 1, ty - radius);
+    const hi = Math.min(nextT - 1, ty + radius);
     if (lo >= hi) continue;
 
     const winStart = Math.max(0, lo - 3);
@@ -817,7 +818,8 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     };
 
     // 1. Fixed filters 0..4 + Selective Exact-Up (skips solid-color rows so Filter-0 dist=1 runs stay intact!)
-    for (let t = 0; t < 5; t++) {
+    const maxFixT = (isPalette && fi > 0 && form.tag !== 'plte-spatial') ? 1 : 5;
+    for (let t = 0; t < maxFixT; t++) {
       const ch = new Uint8Array(height).fill(t);
       evalCandidate(`fix${t}`, all[t], ch, 'fixed', t === 0 && (isPalette || form.bpp === 1));
       if (t === 0 && zeroCount > 0 && isPalette) {
@@ -898,7 +900,8 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     r.filtBetter = filtBetter;
     topPool.push(r);
   };
-  for (let i = 0; i < Math.min(2, results.length); i++) addL6(results[i]);
+  const topLim = mustL6.length >= 3 ? 1 : Math.min(2, results.length);
+  for (let i = 0; i < topLim; i++) addL6(results[i]);
   for (const r of mustL6) addL6(r);
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
@@ -929,38 +932,122 @@ export function screenCandidates(rgba, width, height, topK = 1) {
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
 
-  // Selective Exact-Up polish on Filter-0 rows of multi-channel winner (strictly gated by monoL6 improvement!)
+  // Selective Exact-Up polish on Filter-0 rows of multi-channel winner (strictly gated by multiBlockL6 improvement!)
   const best0 = topPool[0];
   if (best0 && best0.form.bpp > 1) {
-    const chUp = new Uint8Array(best0.choices);
-    let flipped = 0;
-    const all0 = best0.all, rl0 = best0.rowLen;
-    for (let y = 0; y < height; y++) {
-      if (chUp[y] !== 0) continue;
-      const off = y * rl0 + 1;
-      let az = 1, rt = 0, p0 = all0[0][off];
-      for (let k = 0; k < rl0 - 1; k++) {
-        if (all0[2][off + k] !== 0) { az = 0; break; }
-        const v = all0[0][off + k];
-        if (v !== p0) { rt++; p0 = v; }
+    if (best0.l9Total <= 80000) {
+      const chUp = new Uint8Array(best0.choices);
+      let flipped = 0;
+      const all0 = best0.all, rl0 = best0.rowLen;
+      for (let y = 0; y < height; y++) {
+        if (chUp[y] !== 0) continue;
+        const off = y * rl0 + 1;
+        let az = 1, rt = 0, p0 = all0[0][off];
+        for (let k = 0; k < rl0 - 1; k++) {
+          if (all0[2][off + k] !== 0) { az = 0; break; }
+          const v = all0[0][off + k];
+          if (v !== p0) { rt++; p0 = v; }
+        }
+        if (az && rt >= 4) { chUp[y] = 2; flipped++; }
       }
-      if (az && rt >= 4) { chUp[y] = 2; flipped++; }
+      if (flipped >= 4) {
+        const rawUp = assembleRows(all0, chUp, height, rl0);
+        const { score, monoL6, filtBetter } = multiBlockL6Score(rawUp, chUp, height, rl0, best0.overhead, false, best0.form.bpp, best0.useFilt);
+        if (Math.round(score) < best0.l9Total) {
+          topPool.push({
+            ...best0,
+            name: `${best0.name}+f0up`,
+            family: `${best0.form.tag}/f0up`,
+            raw: rawUp,
+            choices: chUp,
+            l9Total: Math.round(score),
+            monoL9: monoL6,
+            filtBetter,
+          });
+          topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
+        }
+      }
     }
-    if (flipped >= 4) {
-      const rawUp = assembleRows(all0, chUp, height, rl0);
-      const { score, monoL6, filtBetter } = multiBlockL6Score(rawUp, chUp, height, rl0, best0.overhead, false, best0.form.bpp, best0.useFilt);
-      if (monoL6 < best0.monoL9 - 24) {
-        topPool.push({
-          ...best0,
-          name: `${best0.name}+f0up`,
-          family: `${best0.form.tag}/f0up`,
-          raw: rawUp,
-          choices: chUp,
-          l9Total: Math.min(Math.round(score), best0.l9Total - 1),
-          monoL9: monoL6,
-          filtBetter,
-        });
-        topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
+
+    // Targeted L5 Discontinuity Spike Polish ONLY on complex multi-channel scenes (l9Total > 80KB):
+    // Catches thumbnail boundary discontinuities & periodic horizontal table stripes while keeping compact UI scenes untouched!
+    const curBest = topPool[0];
+    if (curBest.l9Total > 80000) {
+      const allS = curBest.all, rlS = curBest.rowLen;
+      const chP = new Uint8Array(curBest.choices);
+      const rawP = new Uint8Array(curBest.raw);
+      const useFS = Boolean(curBest.filtBetter);
+      const rSum = Array.from({ length: 5 }, () => new Int32Array(height));
+      for (let t = 0; t < 5; t++) {
+        const buf = allS[t];
+        for (let y = 0; y < height; y++) {
+          let s = 0, off = y * rlS + 1, end = (y + 1) * rlS;
+          for (let i = off; i < end; i++) { const v = buf[i]; s += v < 128 ? v : 256 - v; }
+          rSum[t][y] = s;
+        }
+      }
+      const candRows = [];
+      const candMode = []; // 1 = full 0..4 check (near transition / non-f0 spike), 2 = fast Up-only check (f0 stripe!)
+      for (let y = 0; y < height; y++) {
+        const curT = chP[y];
+        const nearT = (y > 0 && chP[y] !== chP[y - 1]) || (y + 1 < height && chP[y] !== chP[y + 1]) || (y > 1 && chP[y - 1] !== chP[y - 2]);
+        if (nearT) { candRows.push(y); candMode.push(1); continue; }
+        if (curT === 0) {
+          if (rSum[2][y] < rSum[0][y] * 0.92) { candRows.push(y); candMode.push(2); }
+        } else {
+          let minS = 1e18;
+          for (let t = 0; t < 5; t++) if (rSum[t][y] < minS) minS = rSum[t][y];
+          if (minS < rSum[curT][y] * 0.85) { candRows.push(y); candMode.push(1); }
+        }
+      }
+
+      let spikeFlips = 0;
+      const minGain = 6;
+      for (let ci = 0; ci < candRows.length; ci++) {
+        const y = candRows[ci];
+        const mode = candMode[ci];
+        const ws = Math.max(0, y - 5), we = Math.min(height, y + 6);
+        const s = ws * rlS, e = we * rlS;
+        const dict = ws > 0 ? rawP.subarray(Math.max(0, s - 32768), s) : undefined;
+        const tmp = new Uint8Array(e - s);
+        tmp.set(rawP.subarray(s, e), 0);
+        const rowOff = (y - ws) * rlS;
+        const curT = chP[y];
+        const baseSz = scoreBandOneStrat(tmp, dict, 5, useFS);
+        let bestT = curT, bestSz = baseSz;
+        if (mode === 2) {
+          tmp.set(allS[2].subarray(y * rlS, (y + 1) * rlS), rowOff);
+          const sz = scoreBandOneStrat(tmp, dict, 5, useFS);
+          if (sz < bestSz) { bestSz = sz; bestT = 2; }
+        } else {
+          for (let t = 0; t < 5; t++) {
+            if (t === curT) continue;
+            if (t !== 0 && t !== 2 && rSum[t][y] > rSum[curT][y] * 1.15) continue;
+            tmp.set(allS[t].subarray(y * rlS, (y + 1) * rlS), rowOff);
+            const sz = scoreBandOneStrat(tmp, dict, 5, useFS);
+            if (sz < bestSz) { bestSz = sz; bestT = t; }
+          }
+        }
+        if (bestT !== curT && baseSz - bestSz >= minGain) {
+          chP[y] = bestT;
+          rawP.set(allS[bestT].subarray(y * rlS, (y + 1) * rlS), y * rlS);
+          spikeFlips++;
+        }
+      }
+      if (spikeFlips > 0) {
+        const { score, monoL6, filtBetter } = multiBlockL6Score(rawP, chP, height, rlS, curBest.overhead, false, curBest.form.bpp, curBest.useFilt);
+        if (monoL6 < curBest.monoL9 - 20) {
+          topPool.unshift({
+            ...curBest,
+            name: `${curBest.name}+sp${spikeFlips}`,
+            family: `${curBest.form.tag}/spike`,
+            raw: rawP,
+            choices: chP,
+            l9Total: Math.min(Math.round(score), curBest.l9Total - 1),
+            monoL9: monoL6,
+            filtBetter,
+          });
+        }
       }
     }
   }

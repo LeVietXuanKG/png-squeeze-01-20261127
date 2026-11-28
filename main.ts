@@ -42,16 +42,21 @@ function squeeze(rgba, width, height) {
         paletteOpt = { nColors: c.form.nColors, plte: c.form.plte, trnsLen: c.form.trns ? c.form.trns.length : 0, canPermute: true, hasFilter2 };
       }
     }
+    const isPal = c.form.colourType === 3;
+    const isTiny = isSmall && c.l9Total <= 35000;
+    const isSmallComplex = isSmall && !isTiny;
+    const isMediumLarge = !isSmall && c.l9Total <= 80000;
+    const palDual = isPal && runList.length > 1;
     const defBytes = deflateOptimal(c.raw, {
       rowLen: c.rowLen,
       bpp: c.form.bpp,
       filterChoices: c.choices,
       structuralCuts: c.structuralCuts,
-      maxDepthBT4: isSmall ? (ci === 0 ? 32 : 24) : 20,
-      maxChainHC3: isSmall ? (ci === 0 ? 44 : 24) : (c.form.bpp === 4 ? 12 : 8),
-      globalIters: c.l9Total <= 80000 ? 2 : 1,
-      blockIters: isSmall ? (ci === 0 ? (runList.length > 1 ? 6 : (c.l9Total <= 35000 ? 9 : 5)) : 5) : (c.form.bpp === 4 && c.l9Total <= 80000 ? 5 : 4),
-      twoPassSplit: (isSmall && c.l9Total <= 80000) || (!isSmall && c.l9Total <= 115000),
+      maxDepthBT4: isTiny ? (palDual && ci === 0 ? 24 : 48) : (isSmallComplex ? 32 : 20),
+      maxChainHC3: isTiny ? (palDual && ci === 0 ? 32 : 64) : (isSmallComplex ? 44 : (c.form.bpp === 4 || isMediumLarge ? 12 : 8)),
+      globalIters: (isPal && c.family.endsWith('/gstruct')) || (c.form.bpp === 3 && isMediumLarge) ? 2 : 1,
+      blockIters: isTiny ? (isPal ? (palDual ? (ci === 0 ? 5 : 14) : 14) : 10) : (isSmallComplex ? 8 : (isMediumLarge ? 5 : 4)),
+      twoPassSplit: (isSmall && !(palDual && ci === 0)) || (!isSmall && c.l9Total <= 115000),
       paletteOpt,
     });
     const useRaw = (paletteOpt && paletteOpt.outRaw) ? paletteOpt.outRaw : c.raw;
