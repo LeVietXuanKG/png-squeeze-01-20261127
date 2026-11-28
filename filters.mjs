@@ -764,11 +764,10 @@ function multiBlockL6Score(raw, choices, height, rowLen, overhead, isPalette, bp
 
   const unsplitTrans = Math.max(0, rawTrans - segTrans);
   let seg = 6 + overhead + segTrans * (bpp === 1 ? 10 : 4) + unsplitTrans * (bpp === 1 ? 8 : 3);
-  const segLvl = bpp > 1 ? 5 : 6;
   for (let b = 0; b < cuts.length - 1; b++) {
     const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen;
     const dict = s > 0 ? raw.subarray(Math.max(0, s - 32768), s) : undefined;
-    seg += scoreBandOneStrat(raw.subarray(s, e), dict, segLvl, filtBetter);
+    seg += scoreBandOneStrat(raw.subarray(s, e), dict, 6, filtBetter);
   }
   return { score: Math.min(mono, seg), monoL6: mono, filtBetter };
 }
