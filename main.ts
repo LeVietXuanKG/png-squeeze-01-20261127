@@ -48,10 +48,10 @@ function squeeze(rgba, width, height) {
     const greyDual = c.form.isGreyRamp && runList.length > 1;
     const tightBudget = detWorkUnits >= 48;
     const heavyBudget = detWorkUnits >= 36;
-    let maxDepthBT4 = isTiny ? (palDual && ci === 0 ? 32 : (greyDual && ci === 1 ? 64 : 80)) : (isSmallComplex ? 64 : (isMassivePhoto ? 24 : (isMedPhoto ? 28 : 44)));
-    let maxChainHC3 = isTiny ? (palDual && ci === 0 ? 32 : (greyDual && ci === 1 ? 64 : 80)) : (isSmallComplex ? 64 : (isMassivePhoto ? 16 : (isMedPhoto ? 18 : 36)));
-    let globalIters = (!isSmall && c.form.bpp === 3 && c.l9Total <= 80000) ? 2 : 1;
-    let blockIters = isTiny ? (palDual && ci === 0 ? 6 : (greyDual && ci === 1 ? 16 : 20)) : (isSmallComplex ? 16 : (isMassivePhoto ? 7 : (isMedPhoto ? 11 : 11)));
+    let maxDepthBT4 = isTiny ? (palDual && ci === 0 ? 32 : (greyDual ? 64 : 80)) : (isSmallComplex ? 64 : (isMassivePhoto ? 24 : (isMedPhoto ? 28 : 40)));
+    let maxChainHC3 = isTiny ? (palDual && ci === 0 ? 32 : (greyDual ? 64 : 80)) : (isSmallComplex ? 64 : (isMassivePhoto ? 16 : (isMedPhoto ? 18 : 32)));
+    let globalIters = 1;
+    let blockIters = isTiny ? (palDual && ci === 0 ? 6 : (greyDual ? 16 : 20)) : (isSmallComplex ? 16 : (isMassivePhoto ? 7 : (isMedPhoto ? 11 : 10)));
     let twoPassSplit = (isSmall && !(palDual && ci === 0)) || (!isSmall && c.l9Total <= 215000);
     let exLimit = isTiny ? 10 : (isSmallComplex ? 8 : (isMassivePhoto ? 5 : 6));
     let splitGrid = isSmallComplex ? 72 : (isMassivePhoto ? 56 : 88);
