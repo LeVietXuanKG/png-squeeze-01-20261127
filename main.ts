@@ -23,7 +23,7 @@ function squeeze(rgba, width, height) {
     const c = runList[ci];
     const isSmall = c.raw.length <= 1200000;
     let paletteOpt = null;
-    if (c.form.colourType === 3 && c.form.plte && !c.form.isGreyRamp) {
+    if (c.form.colourType === 3 && c.form.plte && !c.form.isGreyRamp && !c.form.isScanlinePal) {
       let canPermute = true, hasFilter2 = false;
       for (let y = 0; y < height; y++) {
         const ft = c.choices[y];

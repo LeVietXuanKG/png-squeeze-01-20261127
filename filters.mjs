@@ -1,5 +1,6 @@
 import { constants, deflateRawSync, deflateSync } from 'node:zlib';
 import { paeth } from './png.mjs';
+import { buildScanlinePaletteCandidates } from './scanline_pal.mjs';
 
 function wordsOf(rgba) {
   const at = rgba.byteOffset % 4 === 0 ? rgba : rgba.slice();
@@ -918,6 +919,9 @@ export function formsOf(rgba, width, height) {
     if (colours.length > 2) {
       addPlte(spatialOrderPalette(baseIdx, width, height, colours, edgeW), 'plte-spatial');
     }
+    if (opaque && !grey && colours.length >= 2 && colours.length <= 96 && forms.length > 0) {
+      forms[0].scanlineMeta = { colours, baseIdx, edgeW };
+    }
     if (!grey) return forms;
   }
   const key = opaque ? null : transparentKey(rgba, grey);
@@ -1826,6 +1830,21 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       }
     }
 
+    // 2b. Scanline-Aware Palette Encoders (Overlapped-DB4 Color-Invariant 4x + Exact 0-Miss Eulerian 2x)
+    if (fi === 0 && form.scanlineMeta) {
+      const spCands = buildScanlinePaletteCandidates(
+        form.scanlineMeta.colours,
+        form.scanlineMeta.baseIdx,
+        width,
+        height,
+        form.scanlineMeta.edgeW,
+      );
+      for (let si = 0; si < spCands.length; si++) {
+        results.push(spCands[si]);
+        mustL6.push(spCands[si]);
+      }
+    }
+
     // 3. Adaptive Single-Strategy 5x5 Context-Viterbi DP for multi-channel (bpp > 1):
     //    Probe Z_FILTERED vs Z_DEFAULT once on bestFixT so photo-rich RGB runs Z_FILTERED-only (2x faster!)
     //    while UI-heavy RGB/RGBA runs Z_DEFAULT-only (2x faster!)
@@ -2072,50 +2091,52 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       topPool[0].l9Rank = deflateSync(topPool[0].raw, { level: 8, memLevel: 8 }).length + topPool[0].overhead;
     }
     const pBest = topPool[0];
-    const allP = pBest.all, rlP = pBest.rowLen;
-    let hasF2 = false, zCnt = 0;
-    const isZ = new Uint8Array(height);
-    for (let y = 0; y < height; y++) {
-      if (pBest.choices[y] === 2) hasF2 = true;
-      let z = 1;
-      const off = y * rlP + 1;
-      for (let k = 0; k < width; k++) if (allP[2][off + k] !== 0) { z = 0; break; }
-      isZ[y] = z;
-      if (z) zCnt++;
-    }
-    if (hasF2 && zCnt > 0) {
-      const chT = new Uint8Array(pBest.choices), rawT = new Uint8Array(pBest.raw);
-      let flips = 0;
-      for (let y = 0; y < height; ) {
-        if (!isZ[y]) { y++; continue; }
-        let y1 = y + 1;
-        while (y1 < height && isZ[y1] && chT[y1] === chT[y]) y1++;
-        const alt = chT[y] === 2 ? 0 : 2;
-        const ws = Math.max(0, y - 12), we = Math.min(height, y1 + 12);
-        const dict = ws > 0 ? rawT.subarray(Math.max(0, ws * rlP - 32768), ws * rlP) : undefined;
-        const w0 = rawT.subarray(ws * rlP, we * rlP);
-        const s0 = deflateSync(w0, dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
-        const tmp = new Uint8Array(w0);
-        for (let k = y; k < y1; k++) tmp.set(allP[alt].subarray(k * rlP, (k + 1) * rlP), (k - ws) * rlP);
-        const s1 = deflateSync(tmp, dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
-        if (s1 < s0) {
-          for (let k = y; k < y1; k++) { chT[k] = alt; rawT.set(allP[alt].subarray(k * rlP, (k + 1) * rlP), k * rlP); }
-          flips++;
-        }
-        y = y1;
+    if (!pBest.form.isScanlinePal) {
+      const allP = pBest.all, rlP = pBest.rowLen;
+      let hasF2 = false, zCnt = 0;
+      const isZ = new Uint8Array(height);
+      for (let y = 0; y < height; y++) {
+        if (pBest.choices[y] === 2) hasF2 = true;
+        let z = 1;
+        const off = y * rlP + 1;
+        for (let k = 0; k < width; k++) if (allP[2][off + k] !== 0) { z = 0; break; }
+        isZ[y] = z;
+        if (z) zCnt++;
       }
-      if (flips > 0) {
-        const l8T = deflateSync(rawT, { level: 8, memLevel: 8 }).length + pBest.overhead;
-        if (l8T < pBest.l9Rank) {
-          topPool.unshift({
-            ...pBest,
-            name: `${pBest.name}+zt${flips}`,
-            family: `${pBest.form.tag}/zt`,
-            raw: rawT,
-            choices: chT,
-            l9Total: Math.min(pBest.l9Total, l8T),
-            l9Rank: l8T,
-          });
+      if (hasF2 && zCnt > 0) {
+        const chT = new Uint8Array(pBest.choices), rawT = new Uint8Array(pBest.raw);
+        let flips = 0;
+        for (let y = 0; y < height; ) {
+          if (!isZ[y]) { y++; continue; }
+          let y1 = y + 1;
+          while (y1 < height && isZ[y1] && chT[y1] === chT[y]) y1++;
+          const alt = chT[y] === 2 ? 0 : 2;
+          const ws = Math.max(0, y - 12), we = Math.min(height, y1 + 12);
+          const dict = ws > 0 ? rawT.subarray(Math.max(0, ws * rlP - 32768), ws * rlP) : undefined;
+          const w0 = rawT.subarray(ws * rlP, we * rlP);
+          const s0 = deflateSync(w0, dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
+          const tmp = new Uint8Array(w0);
+          for (let k = y; k < y1; k++) tmp.set(allP[alt].subarray(k * rlP, (k + 1) * rlP), (k - ws) * rlP);
+          const s1 = deflateSync(tmp, dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
+          if (s1 < s0) {
+            for (let k = y; k < y1; k++) { chT[k] = alt; rawT.set(allP[alt].subarray(k * rlP, (k + 1) * rlP), k * rlP); }
+            flips++;
+          }
+          y = y1;
+        }
+        if (flips > 0) {
+          const l8T = deflateSync(rawT, { level: 8, memLevel: 8 }).length + pBest.overhead;
+          if (l8T < pBest.l9Rank) {
+            topPool.unshift({
+              ...pBest,
+              name: `${pBest.name}+zt${flips}`,
+              family: `${pBest.form.tag}/zt`,
+              raw: rawT,
+              choices: chT,
+              l9Total: Math.min(pBest.l9Total, l8T),
+              l9Rank: l8T,
+            });
+          }
         }
       }
     }
@@ -2129,7 +2150,8 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       const key = r.isPalette ? r.form.tag : r.family;
       const metric = r.l9Rank ?? r.l9Total;
       const bestMetric = topPool[0].l9Rank ?? topPool[0].l9Total;
-      const thr = topPool[0].isPalette ? 1.0004 : (topPool[0].form.isGreyRamp && r.form.isGreyRamp && r.form.tag !== topPool[0].form.tag ? 1.012 : 1.0025);
+      const spClose = topPool[0].isPalette && (topPool[0].form.isScanlinePal || r.form.isScanlinePal);
+      const thr = topPool[0].isPalette ? (spClose ? 1.015 : 1.0004) : (topPool[0].form.isGreyRamp && r.form.isGreyRamp && r.form.tag !== topPool[0].form.tag ? 1.012 : 1.0025);
       if (!usedKey.has(key) && metric <= bestMetric * thr) {
         picked.push(r);
         usedKey.add(key);
