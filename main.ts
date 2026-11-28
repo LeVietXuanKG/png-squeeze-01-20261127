@@ -42,20 +42,22 @@ function squeeze(rgba, width, height) {
     const isPal = c.form.colourType === 3 && !c.form.isGreyRamp;
     const isTiny = isSmall && c.l9Total <= 38000;
     const isSmallComplex = isSmall && !isTiny;
-    const isHugePhoto = !isSmall && c.l9Total > 125000;
+    const isMedPhoto = !isSmall && c.l9Total > 125000 && c.l9Total <= 215000;
+    const isMassivePhoto = !isSmall && c.l9Total > 215000;
     const palDual = isPal && runList.length > 1;
+    const greyDual = c.form.isGreyRamp && runList.length > 1;
     const tightBudget = detWorkUnits >= 48;
     const heavyBudget = detWorkUnits >= 36;
-    let maxDepthBT4 = isTiny ? (palDual && ci === 0 ? 32 : 80) : (isSmallComplex ? 64 : (isHugePhoto ? 28 : 44));
-    let maxChainHC3 = isTiny ? (palDual && ci === 0 ? 32 : 80) : (isSmallComplex ? 64 : (isHugePhoto ? 18 : 36));
+    let maxDepthBT4 = isTiny ? (palDual && ci === 0 ? 32 : (greyDual && ci === 1 ? 64 : 80)) : (isSmallComplex ? 64 : (isMassivePhoto ? 24 : (isMedPhoto ? 28 : 44)));
+    let maxChainHC3 = isTiny ? (palDual && ci === 0 ? 32 : (greyDual && ci === 1 ? 64 : 80)) : (isSmallComplex ? 64 : (isMassivePhoto ? 16 : (isMedPhoto ? 18 : 36)));
     let globalIters = (!isSmall && c.form.bpp === 3 && c.l9Total <= 80000) ? 2 : 1;
-    let blockIters = isTiny ? (palDual && ci === 0 ? 6 : 20) : (isSmallComplex ? 14 : (isHugePhoto ? 8 : 11));
-    let twoPassSplit = (isSmall && !(palDual && ci === 0)) || (!isSmall && c.l9Total <= 170000);
-    let exLimit = isTiny ? 10 : (isSmallComplex ? 8 : (isHugePhoto ? 5 : 6));
-    let splitGrid = isSmall ? 72 : 56;
-    let splitKCap = isSmall ? 108 : 84;
-    let exactDpMaxM = isSmall ? 100000 : 85000;
-    let exactDpAllBpp = isSmall;
+    let blockIters = isTiny ? (palDual && ci === 0 ? 6 : (greyDual && ci === 1 ? 16 : 20)) : (isSmallComplex ? 16 : (isMassivePhoto ? 7 : (isMedPhoto ? 11 : 11)));
+    let twoPassSplit = (isSmall && !(palDual && ci === 0)) || (!isSmall && c.l9Total <= 215000);
+    let exLimit = isTiny ? 10 : (isSmallComplex ? 8 : (isMassivePhoto ? 5 : 6));
+    let splitGrid = isSmallComplex ? 72 : (isMassivePhoto ? 56 : 88);
+    let splitKCap = isSmallComplex ? 108 : (isMassivePhoto ? 84 : 132);
+    let exactDpMaxM = isSmallComplex ? 100000 : (isMassivePhoto ? 85000 : 175000);
+    let exactDpAllBpp = !isMassivePhoto;
     let maxRePasses = isTiny ? 2 : 1;
     if (tightBudget && !isTiny) {
       maxDepthBT4 = Math.min(maxDepthBT4, 10);
@@ -67,6 +69,7 @@ function squeeze(rgba, width, height) {
       splitGrid = 36;
       splitKCap = 56;
       exactDpMaxM = 40000;
+      maxRePasses = 1;
     } else if (heavyBudget && !isSmall) {
       maxDepthBT4 = Math.min(maxDepthBT4, 14);
       maxChainHC3 = Math.min(maxChainHC3, 8);
@@ -77,6 +80,7 @@ function squeeze(rgba, width, height) {
       splitGrid = 40;
       splitKCap = 60;
       exactDpMaxM = 45000;
+      maxRePasses = 1;
     }
     detWorkUnits += (c.raw.length / 1000000) * (1 + Math.min(3.5, c.l9Total / 120000));
     const defBytes = deflateOptimal(c.raw, {

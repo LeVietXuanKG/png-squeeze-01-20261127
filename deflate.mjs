@@ -221,7 +221,7 @@ const TMP_DIST_LEN = new Uint8Array(30);
 const BEST_LIT_LEN = new Uint8Array(286);
 const BEST_DIST_LEN = new Uint8Array(30);
 
-function optimizeHuffmanForRle(counts, numSyms, out) {
+function optimizeHuffmanForRle(counts, numSyms, out, diffThr = 4) {
   out.set(counts.subarray(0, numSyms));
   let len = numSyms;
   while (len > 0 && out[len - 1] === 0) len--;
@@ -241,7 +241,7 @@ function optimizeHuffmanForRle(counts, numSyms, out) {
   let limit = out[0], sum = 0;
   let changed = false;
   for (let i = 0; i < len + 1; i++) {
-    if (i === len || RLE_GOOD[i] || (i > 0 && RLE_GOOD[i - 1]) || Math.abs(out[i] - limit) >= 4) {
+    if (i === len || RLE_GOOD[i] || (i > 0 && RLE_GOOD[i - 1]) || Math.abs(out[i] - limit) >= diffThr) {
       if (stride >= 4 || (stride >= 3 && sum === 0)) {
         let count = Math.floor((sum + (stride >> 1)) / stride);
         if (count < 1) count = 1;
@@ -484,7 +484,7 @@ function kraftRepairDynamic(baseInfo, realLitFreq, realDistFreq, extraBitsTotal)
   };
 
   const repairArr = (arr, freq, N) => {
-    const maxP = best.totalBits > 250000 ? 1 : 2;
+    const maxP = best.totalBits > 250000 ? 1 : 3;
     for (let pass = 0; pass < maxP; pass++) {
       let improved = false;
       // 1. 0-Hole Bridge (1-to-2 split & 2-to-3 split): bridge unused 0 between identical non-zero runs!
@@ -886,12 +886,12 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
     return { curBits, dyn };
   };
 
-  const convergeFrom = (basin, initDyn, initLf, initDf, remIters) => {
+  const convergeFrom = (basin, initDyn, initLf, initDf, remIters, isWarm = false) => {
     accL.set(initLf);
     accD.set(initDf);
     const bBestLf = new Uint32Array(initLf);
     const bBestDf = new Uint32Array(initDf);
-    let bBest = initDyn.totalBits;
+    let bBest = isWarm ? Infinity : initDyn.totalBits;
     let bBestDyn = initDyn;
     let lastDyn = initDyn;
     let stag = 0;
@@ -900,21 +900,26 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
       rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5;
       return (rng >>> 0) / 4294967296;
     };
+    const extraHuf = remIters >= 8 ? 1 : 0;
+    const totalIt = remIters + extraHuf;
     const hufStart = Math.max(1, remIters - 2);
     let prevHufRef = null;
-    for (let it = 0; it < remIters; it++) {
+    for (let it = 0; it < totalIt; it++) {
       if (it < hufStart) {
-        let tl = 1, td = 0;
-        for (let i = 0; i < 286; i++) tl += accL[i];
-        for (let i = 0; i < 30; i++) td += accD[i];
-        const lL = Math.log2(tl), lD = Math.log2(Math.max(1, td));
-        // Pure Zopfli smooth-entropy EMA (w=0.5, unused=lL) + post-descent deterministic jitter on stagnation!
+        // Pure Zopfli smooth-entropy EMA (w=0.5, unused=lL) + post-descent deterministic perturbation on stagnation!
         const useJit = remIters >= 10 && it >= 6 && stag >= 2;
         const jit = useJit ? 0.06 : 0;
         if (useJit && stag === 2) {
           for (let i = 0; i < 286; i++) accL[i] = 0.5 * accL[i] + 0.5 * bBestLf[i];
           for (let i = 0; i < 30; i++) accD[i] = 0.5 * accD[i] + 0.5 * bBestDf[i];
+        } else if (useJit && stag === 3) {
+          for (let i = 0; i < 286; i++) if (nextF() < 0.03) accL[i] = bBestLf[(nextF() * 286) | 0];
+          for (let i = 0; i < 30; i++) if (nextF() < 0.05) accD[i] = bBestDf[(nextF() * 30) | 0];
         }
+        let tl = 1, td = 0;
+        for (let i = 0; i < 286; i++) tl += accL[i];
+        for (let i = 0; i < 30; i++) td += accD[i];
+        const lL = Math.log2(tl), lD = Math.log2(Math.max(1, td));
         for (let i = 0; i < 286; i++) {
           let c = accL[i] > 0 ? lL - Math.log2(accL[i]) : lL;
           if (jit > 0) c *= (1 + (nextF() * 2 - 1) * jit);
@@ -958,7 +963,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
   };
 
   if (warm) {
-    convergeFrom(warm.basin, warm.dyn, warm.lf, warm.df, iterations);
+    convergeFrom(warm.basin, warm.dyn, warm.lf, warm.df, iterations, true);
   } else {
     const rawCounts = new Uint32Array(256).fill(1);
     let rawTot = 256;
@@ -978,6 +983,9 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
     const rem = Math.max(0, iterations - 1);
     if (rem > 0) {
       convergeFrom(probes[0].b, probes[0].dyn, probes[0].lf, probes[0].df, rem);
+      if (probes.length >= 2 && rem >= 8 && (end - start) <= 700000 && probes[1].curBits <= probes[0].curBits * 1.035) {
+        convergeFrom(probes[1].b, probes[1].dyn, probes[1].lf, probes[1].df, Math.min(6, Math.floor(rem * 0.45)));
+      }
     }
   }
 
@@ -1125,7 +1133,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
         fastRow[i] = fc;
         if (fc < minFast) minFast = fc;
       }
-      const cutoff = minFast + 20;
+      const cutoff = minFast + 120;
       for (let i = 0; i < j; i++) {
         if (fastRow[i] > cutoff) continue;
         const exDiff = exJ - prefExtra[i];
@@ -1176,13 +1184,13 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
 
   for (let bi = 0; bi < tokSplits.length - 1 && tokSplits.length < 36; ) {
     const a = tokSplits[bi], b = tokSplits[bi + 1];
-    if (b - a >= 1400) {
+    if (b - a >= (allowExactDp ? 650 : 1400)) {
       lfR.fill(0); dfR.fill(0);
       let exR = addRange(lfR, dfR, a, b, 1);
       const baseC = fastDynamicBlockBits(lfR, dfR, exR);
       lfL.fill(0); dfL.fill(0);
       let exL = 0, prevP = a;
-      let bestP = -1, bestC = baseC - 32;
+      let bestP = -1, bestC = baseC - (allowExactDp ? 16 : 32);
       const grid = 11;
       for (let g = 1; g < grid; g++) {
         const p = a + Math.floor(((b - a) * g) / grid);
@@ -1200,60 +1208,66 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
     bi++;
   }
 
-  // O(stepSz) INCREMENTAL boundary slide polish using fast-header exact Huffman cost!
+  // O(stepSz) INCREMENTAL boundary slide polish using exact RLE-smoothed Huffman cost!
   const exactSlideBits = (lf, df, ex) => {
     lf[256] = 1;
-    const dyn = bpp === 1 ? evalDynamicBitsForFreqs(lf, df, lf, df, ex, true) : exactDynamicBlockBitsOnly(lf, df, ex);
+    const dyn = exactDynamicBlockBitsOnly(lf, df, ex);
     const fix = fixedBlockBits(lf, df, ex);
     return dyn < fix ? dyn : fix;
   };
-  for (let bi = 1; bi < tokSplits.length - 1; bi++) {
-    const blkA = tokSplits[bi - 1], blkB = tokSplits[bi + 1];
-    const loLim = blkA + 24, hiLim = blkB - 24;
-    if (loLim >= hiLim) continue;
-    let curC = tokSplits[bi];
-    lfL.fill(0); dfL.fill(0); lfR.fill(0); dfR.fill(0);
-    let exL = addRange(lfL, dfL, blkA, curC, 1);
-    let exR = addRange(lfR, dfR, curC, blkB, 1);
-    let bestBits = fastDynamicBlockBits(lfL, dfL, exL) + fastDynamicBlockBits(lfR, dfR, exR);
-    let usingExact = false;
+  const slidePasses = m <= 80000 ? 2 : 1;
+  for (let sp = 0; sp < slidePasses; sp++) {
+    let anyMoved = false;
+    for (let bi = 1; bi < tokSplits.length - 1; bi++) {
+      const blkA = tokSplits[bi - 1], blkB = tokSplits[bi + 1];
+      const loLim = blkA + 24, hiLim = blkB - 24;
+      if (loLim >= hiLim) continue;
+      let curC = tokSplits[bi];
+      lfL.fill(0); dfL.fill(0); lfR.fill(0); dfR.fill(0);
+      let exL = addRange(lfL, dfL, blkA, curC, 1);
+      let exR = addRange(lfR, dfR, curC, blkB, 1);
+      let bestBits = fastDynamicBlockBits(lfL, dfL, exL) + fastDynamicBlockBits(lfR, dfR, exR);
+      let usingExact = false;
 
-    const slideSteps = m > 120000 ? [1024, 256, 64, 16, 4] : [256, 64, 16, 4, 1];
-    const exactThr = m > 120000 ? 0 : 4;
-    for (const stepSz of slideSteps) {
-      const evalFn = stepSz <= exactThr ? exactSlideBits : fastDynamicBlockBits;
-      if (stepSz <= exactThr && !usingExact) {
-        usingExact = true;
-        bestBits = exactSlideBits(lfL, dfL, exL) + exactSlideBits(lfR, dfR, exR);
-      }
-      let moved = true, guard = 0;
-      while (moved && guard++ < 3) {
-        moved = false;
-        if (curC + stepSz <= hiLim) {
-          const dex = addRange(lfL, dfL, curC, curC + stepSz, 1);
-          addRange(lfR, dfR, curC, curC + stepSz, -1);
-          const b = evalFn(lfL, dfL, exL + dex) + evalFn(lfR, dfR, exR - dex);
-          if (b < bestBits) {
-            bestBits = b; exL += dex; exR -= dex; curC += stepSz; moved = true;
-            continue;
-          }
-          addRange(lfL, dfL, curC, curC + stepSz, -1);
-          addRange(lfR, dfR, curC, curC + stepSz, 1);
+      const slideSteps = m > 120000 ? [1024, 256, 64, 16, 4] : [256, 64, 16, 4, 1];
+      const exactThr = m > 120000 ? 0 : 4;
+      for (const stepSz of slideSteps) {
+        const evalFn = stepSz <= exactThr ? exactSlideBits : fastDynamicBlockBits;
+        if (stepSz <= exactThr && !usingExact) {
+          usingExact = true;
+          bestBits = exactSlideBits(lfL, dfL, exL) + exactSlideBits(lfR, dfR, exR);
         }
-        if (curC - stepSz >= loLim) {
-          const dex = addRange(lfR, dfR, curC - stepSz, curC, 1);
-          addRange(lfL, dfL, curC - stepSz, curC, -1);
-          const b = evalFn(lfL, dfL, exL - dex) + evalFn(lfR, dfR, exR + dex);
-          if (b < bestBits) {
-            bestBits = b; exL -= dex; exR += dex; curC -= stepSz; moved = true;
-            continue;
+        let moved = true, guard = 0;
+        while (moved && guard++ < 3) {
+          moved = false;
+          if (curC + stepSz <= hiLim) {
+            const dex = addRange(lfL, dfL, curC, curC + stepSz, 1);
+            addRange(lfR, dfR, curC, curC + stepSz, -1);
+            const b = evalFn(lfL, dfL, exL + dex) + evalFn(lfR, dfR, exR - dex);
+            if (b < bestBits) {
+              bestBits = b; exL += dex; exR -= dex; curC += stepSz; moved = true;
+              continue;
+            }
+            addRange(lfL, dfL, curC, curC + stepSz, -1);
+            addRange(lfR, dfR, curC, curC + stepSz, 1);
           }
-          addRange(lfR, dfR, curC - stepSz, curC, -1);
-          addRange(lfL, dfL, curC - stepSz, curC, 1);
+          if (curC - stepSz >= loLim) {
+            const dex = addRange(lfR, dfR, curC - stepSz, curC, 1);
+            addRange(lfL, dfL, curC - stepSz, curC, -1);
+            const b = evalFn(lfL, dfL, exL - dex) + evalFn(lfR, dfR, exR + dex);
+            if (b < bestBits) {
+              bestBits = b; exL -= dex; exR += dex; curC -= stepSz; moved = true;
+              continue;
+            }
+            addRange(lfR, dfR, curC - stepSz, curC, -1);
+            addRange(lfL, dfL, curC - stepSz, curC, 1);
+          }
         }
       }
+      if (curC !== tokSplits[bi]) anyMoved = true;
+      tokSplits[bi] = curC;
     }
-    tokSplits[bi] = curC;
+    if (!anyMoved) break;
   }
 
   const byteSplits = [0];
@@ -1424,7 +1438,10 @@ function mergeAdjacentBlocks(core, data, blocks, mergeIters, pureSmooth = false)
         }
       }
       const fastComb = fastDynamicBlockBits(lf, df, ex);
-      if (fastComb <= combBits + 16) tryMerge = true;
+      if (fastComb <= combBits + 240) {
+        const exComb = exactDynamicBlockBitsOnly(lf, df, ex);
+        if (exComb <= combBits + 48) tryMerge = true;
+      }
     }
     if (tryMerge) {
       const donor = (a.end - a.start >= c.end - c.start ? a : c);
@@ -1458,7 +1475,7 @@ function blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall) {
   if (onlyFix4 && eB - sB >= 60000) return [0];
   if (onlyFix0) return isSmall ? [1, 2] : [1];
   if (isSmall) return [0, 1, 3];
-  if (eB - sB >= 200000) return f4Cnt * 2 >= rCnt ? [0, 3] : [1, 3];
+  if (eB - sB >= 60000) return f4Cnt * 2 >= rCnt ? [0, 3] : [1, 3];
   return [1];
 }
 
@@ -1481,7 +1498,7 @@ export function deflateOptimal(data, {
   maxRePasses = 1,
 } = {}) {
   const isSmall = data.length <= 1200000;
-  const pureSmooth = bpp === 4;
+  const pureSmooth = false;
   const { core } = loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3, exLimit);
   // Always use Basin 1 for Pass-1 global tokenization (preserves crisp structural splits on mixed photo+UI scenes!)
   const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, [1], null, pureSmooth);
@@ -1513,12 +1530,12 @@ export function deflateOptimal(data, {
         const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, compactSmall);
         const iters = passIdx === 0
           ? blockIters
-          : (useWarm ? 1 : Math.max(2, Math.min(3, blockIters - 2)));
+          : (useWarm ? (compactSmall ? 6 : 3) : Math.max(4, Math.min(8, Math.floor(blockIters * 0.55))));
         const blk = iterateOptimalBlock(core, data, sB, eB, iters, bList, useWarm ? donor.warm : null, pureSmooth);
         blockCache.set(key, blk);
         blocks.push(blk);
       }
-      const merged = mergeAdjacentBlocks(core, data, blocks, 1, pureSmooth);
+      const merged = mergeAdjacentBlocks(core, data, blocks, compactSmall ? 4 : 2, pureSmooth);
       for (const mb of merged.blocks) {
         const mk = `${mb.start}:${mb.end}`;
         const prev = blockCache.get(mk);
@@ -1569,14 +1586,41 @@ export function deflateOptimal(data, {
   for (let i = 0; i < bestBlocks.length; i++) {
     const blk = bestBlocks[i];
     if (blk.mode === 'dynamic' && blk.info && blk.warm) {
-      let bestInfo = kraftRepairDynamic(blk.info, blk.warm.lf, blk.warm.df, blk.extra);
+      const lf = blk.warm.lf, df = blk.warm.df;
+      for (const thr of [2, 3, 6, 8, 12, 16, 24]) {
+        const lc = optimizeHuffmanForRle(lf, 286, SMOOTH_LIT, thr);
+        SMOOTH_LIT[256] = 1;
+        const dc = optimizeHuffmanForRle(df, 30, SMOOTH_DIST, thr);
+        if (lc && dc) {
+          const b1 = evalDynamicBitsForFreqs(SMOOTH_LIT, SMOOTH_DIST, lf, df, blk.extra);
+          if (b1 < blk.bits) {
+            const infoN = buildDynamicInfoForFreqs(SMOOTH_LIT, SMOOTH_DIST, lf, df, blk.extra);
+            if (infoN && infoN.totalBits < blk.bits) { bestTotalBits -= (blk.bits - infoN.totalBits); blk.info = infoN; blk.bits = infoN.totalBits; }
+          }
+        }
+        if (lc) {
+          const b2 = evalDynamicBitsForFreqs(SMOOTH_LIT, df, lf, df, blk.extra);
+          if (b2 < blk.bits) {
+            const infoN = buildDynamicInfoForFreqs(SMOOTH_LIT, df, lf, df, blk.extra);
+            if (infoN && infoN.totalBits < blk.bits) { bestTotalBits -= (blk.bits - infoN.totalBits); blk.info = infoN; blk.bits = infoN.totalBits; }
+          }
+        }
+        if (dc) {
+          const b3 = evalDynamicBitsForFreqs(lf, SMOOTH_DIST, lf, df, blk.extra);
+          if (b3 < blk.bits) {
+            const infoN = buildDynamicInfoForFreqs(lf, SMOOTH_DIST, lf, df, blk.extra);
+            if (infoN && infoN.totalBits < blk.bits) { bestTotalBits -= (blk.bits - infoN.totalBits); blk.info = infoN; blk.bits = infoN.totalBits; }
+          }
+        }
+      }
+      let bestInfo = kraftRepairDynamic(blk.info, lf, df, blk.extra);
       if (bestInfo.totalBits < blk.bits) {
         const gain = blk.bits - bestInfo.totalBits;
         bestTotalBits -= gain;
         blk.info = bestInfo;
         blk.bits = bestInfo.totalBits;
         // 1-pass re-parse ONLY when Kraft repair achieved meaningful gain
-        if (gain >= 32) {
+        if (gain >= 8) {
           for (let s = 0; s < 286; s++) repLitCost[s] = blk.info.litLen[s] > 0 ? blk.info.litLen[s] : 15.5;
           for (let s = 0; s < 30; s++) repDistCost[s] = blk.info.distLen[s] > 0 ? blk.info.distLen[s] : 15.5;
           const { count, extraBits } = runParseStatsOnly(core, blk.start, blk.end, repLitCost, repDistCost);
