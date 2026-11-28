@@ -739,12 +739,37 @@ function loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3) {
   const core = getWasmCore(DIST_TO_SYM, LEN_BASE, LEN_TO_SYM, LEN_TO_EXTRA, DIST_EXTRA);
   core.data.set(data, 0);
   const strideDists = [];
-  const addD = (d) => { if (d >= 1 && d <= 32768 && !strideDists.includes(d)) strideDists.push(d); };
+  const addD = (d) => { if (d >= 1 && d <= 32768 && strideDists.length < 32 && !strideDists.includes(d)) strideDists.push(d); };
   addD(1);
-  if (bpp > 1) { addD(bpp); addD(bpp * 2); }
-  const maxRows = bpp === 1 ? 8 : 4;
-  for (let r = 1; r <= maxRows; r++) addD(rowLen * r);
-  addD(rowLen - bpp); addD(rowLen + bpp);
+  if (bpp > 1) {
+    addD(bpp); addD(bpp * 2);
+    const maxR = Math.min(4, Math.floor(32768 / rowLen));
+    for (let r = 1; r <= maxR; r++) addD(rowLen * r);
+    addD(rowLen - bpp); addD(rowLen + bpp);
+  } else {
+    const maxR = Math.min(25, Math.floor(32768 / rowLen));
+    for (let r = 1; r <= Math.min(8, maxR); r++) addD(rowLen * r);
+    addD(rowLen - 1); addD(rowLen + 1);
+    if (maxR > 8) {
+      // Dynamic 1-bpp 2D-Stride discovery (< 1ms): add top 4 non-RLE 4-byte match strides from r=9..maxR!
+      const n = data.length;
+      const scores = [];
+      for (let r = 9; r <= maxR; r++) {
+        const d = rowLen * r;
+        let hits = 0;
+        for (let i = d; i < n - 4; i += 16) {
+          const v = data[i];
+          if (v === data[i - 1] && v === data[i + 1] && v === data[i + 2]) continue;
+          if (data[i - d] === v && data[i - d + 1] === data[i + 1] && data[i - d + 2] === data[i + 2] && data[i - d + 3] === data[i + 3]) hits++;
+        }
+        scores.push([hits, d]);
+      }
+      scores.sort((a, b) => b[0] - a[0]);
+      for (let k = 0; k < scores.length && strideDists.length < 15; k++) {
+        if (scores[k][0] > 0) addD(scores[k][1]);
+      }
+    }
+  }
   strideDists.sort((a, b) => a - b);
   for (let i = 0; i < strideDists.length; i++) core.strides[i] = strideDists[i];
   const mCount = core.buildMatchTable(data.length, bpp, maxDepthBT4, maxChainHC3, strideDists.length);
@@ -803,9 +828,10 @@ function initBasinCosts(basin, rawCounts, logRaw, litCost, distCost) {
     for (let i = 256; i < 286; i++) litCost[i] = 6.2;
     distCost.fill(4.5);
   } else {
-    for (let i = 0; i < 256; i++) litCost[i] = Math.min(10.0, logRaw - Math.log2(rawCounts[i]) + 0.5);
-    for (let i = 256; i < 286; i++) litCost[i] = 7.8;
-    distCost.fill(7.5);
+    // Basin 3 (B3-raw): exact raw literal entropy + balanced match/short-dist prior (crushes photo/f4 blocks!)
+    for (let i = 0; i < 256; i++) litCost[i] = logRaw - Math.log2(rawCounts[i]);
+    for (let i = 256; i < 286; i++) litCost[i] = 7.5;
+    distCost.fill(6.0);
     for (let d = 0; d < 4; d++) distCost[d] = 3.0;
   }
 }
@@ -874,8 +900,8 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
         for (let i = 0; i < 30; i++) td += accD[i];
         const lL = Math.log2(tl), lD = Math.log2(Math.max(1, td));
         // Pure Zopfli smooth-entropy EMA (w=0.5, unused=lL) + post-descent deterministic jitter on stagnation!
-        const useJit = it >= 4 && stag >= 2;
-        const jit = useJit ? 0.075 : 0;
+        const useJit = remIters >= 10 && it >= 6 && stag >= 2;
+        const jit = useJit ? 0.06 : 0;
         if (useJit && stag === 2) {
           for (let i = 0; i < 286; i++) accL[i] = 0.5 * accL[i] + 0.5 * bBestLf[i];
           for (let i = 0; i < 30; i++) accD[i] = 0.5 * accD[i] + 0.5 * bBestDf[i];
@@ -936,7 +962,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
     const rem = Math.max(0, iterations - 1);
     if (rem > 0) {
       convergeFrom(probes[0].b, probes[0].dyn, probes[0].lf, probes[0].df, rem);
-      if (probes.length > 1 && probes[1].curBits <= probes[0].curBits * 1.0015 && rem >= 6) {
+      if (probes.length > 1 && probes[1].curBits <= probes[0].curBits * 1.003 && rem >= 5) {
         convergeFrom(probes[1].b, probes[1].dyn, probes[1].lf, probes[1].df, Math.min(2, rem - 1));
       }
     }
@@ -1410,7 +1436,7 @@ function blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall) {
     for (let y = r0; y <= r1; y++) if (filterChoices[y] !== 0) { onlyFix0 = false; break; }
   }
   if (onlyFix0) return (eB - sB >= 500000) ? [0, 1] : [1];
-  return [0, 1];
+  return (eB - sB >= 120000) ? [0, 1, 3] : [0, 1];
 }
 
 export function deflateOptimal(data, {
@@ -1428,7 +1454,7 @@ export function deflateOptimal(data, {
   const isSmall = data.length <= 1200000;
   const pureSmooth = bpp === 4;
   const { core } = loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3);
-  // Always use Basin 1 for Pass-1 global tokenization (never literal-heavy Basin 0!)
+  // Always use Basin 1 for Pass-1 global tokenization (preserves crisp structural splits on mixed photo+UI scenes!)
   const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, [1], null, pureSmooth);
 
   let bestBlocks = [single];
@@ -1436,58 +1462,73 @@ export function deflateOptimal(data, {
 
   if (single.tokens && single.tokens.tokLen.length >= 240) {
     const compactSmall = isSmall && single.tokens.tokLen.length <= 35000;
+    const blockCache = new Map();
+    const evalCachedPass = (splits, prevBlocks, passIdx) => {
+      const blocks = [];
+      for (let b = 0; b < splits.length - 1; b++) {
+        const sB = splits[b], eB = splits[b + 1];
+        const key = `${sB}:${eB}`;
+        const hit = blockCache.get(key);
+        if (hit) {
+          blocks.push(hit);
+          continue;
+        }
+        let donor = null, bestOvl = 0;
+        if (prevBlocks) {
+          for (const pb of prevBlocks) {
+            const ovl = Math.min(eB, pb.end) - Math.max(sB, pb.start);
+            if (ovl > bestOvl && pb.warm) { bestOvl = ovl; donor = pb; }
+          }
+        }
+        const useWarm = passIdx >= 1 && donor && bestOvl >= (eB - sB) * 0.55;
+        const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, compactSmall);
+        const iters = passIdx === 0
+          ? blockIters
+          : (useWarm ? (isSmall ? 2 : 1) : Math.max(2, Math.min(4, blockIters - 2)));
+        const blk = iterateOptimalBlock(core, data, sB, eB, iters, bList, useWarm ? donor.warm : null, pureSmooth);
+        blockCache.set(key, blk);
+        blocks.push(blk);
+      }
+      const merged = mergeAdjacentBlocks(core, data, blocks, 1, pureSmooth);
+      for (const mb of merged.blocks) {
+        const mk = `${mb.start}:${mb.end}`;
+        const prev = blockCache.get(mk);
+        if (!prev || mb.bits < prev.bits) blockCache.set(mk, mb);
+      }
+      return merged;
+    };
+
     const splits1 = findOptimalBlockSplits(data, single.tokens, rowLen, filterChoices, structuralCuts, bpp);
     if (splits1.length > 2) {
-      const splitBlocks = [];
-      for (let b = 0; b < splits1.length - 1; b++) {
-        const sB = splits1[b], eB = splits1[b + 1];
-        const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, compactSmall);
-        splitBlocks.push(iterateOptimalBlock(core, data, sB, eB, blockIters, bList, null, pureSmooth));
-      }
-      const m1 = mergeAdjacentBlocks(core, data, splitBlocks, 1, pureSmooth);
+      const m1 = evalCachedPass(splits1, null, 0);
       if (m1.totalBits < bestTotalBits) {
         bestTotalBits = m1.totalBits;
         bestBlocks = m1.blocks;
       }
 
       if (twoPassSplit && m1.blocks.length >= 2) {
-        const combinedToks = concatBlockTokens(m1.blocks);
-        if (combinedToks) {
-          const prevCuts = m1.blocks.slice(1).map((b) => b.start);
+        let curBestM = m1;
+        const maxRePasses = 1;
+        for (let rp = 1; rp <= maxRePasses; rp++) {
+          const combinedToks = concatBlockTokens(curBestM.blocks);
+          if (!combinedToks) break;
+          const prevCuts = curBestM.blocks.slice(1).map((b) => b.start);
           const unionExtra = structuralCuts ? [...structuralCuts, ...prevCuts] : prevCuts;
-          const splits2 = findOptimalBlockSplits(data, combinedToks, rowLen, filterChoices, unionExtra, bpp);
-          const prevMap = new Map(m1.blocks.map((b) => [`${b.start}:${b.end}`, b]));
-          let changed = splits2.length - 1 !== m1.blocks.length;
+          const nextSplits = findOptimalBlockSplits(data, combinedToks, rowLen, filterChoices, unionExtra, bpp);
+          const prevKeys = new Set(curBestM.blocks.map((b) => `${b.start}:${b.end}`));
+          let changed = nextSplits.length - 1 !== curBestM.blocks.length;
           if (!changed) {
-            for (let b = 0; b < splits2.length - 1; b++) {
-              if (!prevMap.has(`${splits2[b]}:${splits2[b + 1]}`)) { changed = true; break; }
+            for (let b = 0; b < nextSplits.length - 1; b++) {
+              if (!prevKeys.has(`${nextSplits[b]}:${nextSplits[b + 1]}`)) { changed = true; break; }
             }
           }
-          if (changed && splits2.length > 2) {
-            const blocks2 = [];
-            for (let b = 0; b < splits2.length - 1; b++) {
-              const sB = splits2[b], eB = splits2[b + 1];
-              const exactPrev = prevMap.get(`${sB}:${eB}`);
-              if (exactPrev) {
-                blocks2.push(exactPrev);
-              } else {
-                let donor = null, bestOvl = 0;
-                for (const pb of m1.blocks) {
-                  const ovl = Math.min(eB, pb.end) - Math.max(sB, pb.start);
-                  if (ovl > bestOvl && pb.warm) { bestOvl = ovl; donor = pb; }
-                }
-                const useWarm = donor && bestOvl >= (eB - sB) * 0.55;
-                const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, compactSmall);
-                const warmIt = isSmall ? 2 : 1;
-                blocks2.push(iterateOptimalBlock(core, data, sB, eB, useWarm ? warmIt : Math.max(2, Math.min(4, blockIters - 2)), bList, useWarm ? donor.warm : null, pureSmooth));
-              }
-            }
-            const m2 = mergeAdjacentBlocks(core, data, blocks2, 1, pureSmooth);
-            if (m2.totalBits < bestTotalBits) {
-              bestTotalBits = m2.totalBits;
-              bestBlocks = m2.blocks;
-            }
-          }
+          if (!changed || nextSplits.length <= 2) break;
+          const mNext = evalCachedPass(nextSplits, curBestM.blocks, rp);
+          if (mNext.totalBits < bestTotalBits) {
+            bestTotalBits = mNext.totalBits;
+            bestBlocks = mNext.blocks;
+            curBestM = mNext;
+          } else break;
         }
       }
     }

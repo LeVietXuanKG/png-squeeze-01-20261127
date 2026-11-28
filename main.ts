@@ -17,16 +17,16 @@ function squeeze(rgba, width, height) {
   const z1d = new Uint8Array(deflateSync(primary.raw, { level: 1, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }));
   bestPng = encodePng(width, height, primary.form, z1d);
 
-  // Deterministic budget scaling (zero wall-clock reads; targets <= 17s Docker 1-CPU = <= 37s cloud gVisor!)
-  // For palette images, only run a 2nd candidate when it uses a different filter family (since paletteOpt already optimizes slot order!)
-  const runList = (primary.form.colourType === 3 && cands.length >= 2 && cands[1].family.split('/')[1] !== primary.family.split('/')[1])
+  // Deterministic budget scaling (zero wall-clock reads; targets <= 20s Docker 1-CPU = <= 42s cloud gVisor!)
+  // For flat palette images, only run a 2nd candidate when it uses a different filter family (since paletteOpt already optimizes slot order!)
+  const runList = (primary.form.colourType === 3 && !primary.form.isGreyRamp && cands.length >= 2 && cands[1].family.split('/')[1] !== primary.family.split('/')[1])
     ? cands
     : [primary];
   for (let ci = 0; ci < runList.length; ci++) {
     const c = runList[ci];
     const isSmall = c.raw.length <= 1200000;
     let paletteOpt = null;
-    if (c.form.colourType === 3 && c.form.plte) {
+    if (c.form.colourType === 3 && c.form.plte && !c.form.isGreyRamp) {
       let canPermute = true, hasFilter2 = false;
       for (let y = 0; y < height; y++) {
         const ft = c.choices[y];
@@ -42,7 +42,7 @@ function squeeze(rgba, width, height) {
         paletteOpt = { nColors: c.form.nColors, plte: c.form.plte, trnsLen: c.form.trns ? c.form.trns.length : 0, canPermute: true, hasFilter2 };
       }
     }
-    const isPal = c.form.colourType === 3;
+    const isPal = c.form.colourType === 3 && !c.form.isGreyRamp;
     const isTiny = isSmall && c.l9Total <= 35000;
     const isSmallComplex = isSmall && !isTiny;
     const isMediumLarge = !isSmall && c.l9Total <= 80000;
@@ -53,9 +53,9 @@ function squeeze(rgba, width, height) {
       filterChoices: c.choices,
       structuralCuts: c.structuralCuts,
       maxDepthBT4: isTiny ? (palDual && ci === 0 ? 24 : 48) : (isSmallComplex ? 32 : 20),
-      maxChainHC3: isTiny ? (palDual && ci === 0 ? 32 : 64) : (isSmallComplex ? 44 : (c.form.bpp === 4 || isMediumLarge ? 12 : 8)),
-      globalIters: (isPal && c.family.endsWith('/gstruct')) || (c.form.bpp === 3 && isMediumLarge) ? 2 : 1,
-      blockIters: isTiny ? (isPal ? (palDual ? (ci === 0 ? 5 : 14) : 14) : 10) : (isSmallComplex ? 8 : (isMediumLarge ? 5 : 4)),
+      maxChainHC3: isTiny ? (palDual && ci === 0 ? 32 : 64) : (isSmallComplex ? 44 : (isMediumLarge || c.form.bpp === 4 ? 12 : 10)),
+      globalIters: (c.form.bpp === 3 && isMediumLarge) ? 2 : 1,
+      blockIters: isTiny ? (isPal ? (palDual ? (ci === 0 ? 5 : 12) : 12) : 10) : (isSmallComplex ? 8 : (isMediumLarge || c.form.bpp === 3 ? 5 : 4)),
       twoPassSplit: (isSmall && !(palDual && ci === 0)) || (!isSmall && c.l9Total <= 115000),
       paletteOpt,
     });

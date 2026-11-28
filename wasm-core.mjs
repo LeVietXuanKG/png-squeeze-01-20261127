@@ -12,7 +12,7 @@
 export const OFF_LIT_COST    = 0;          // 286 x f32
 export const OFF_LEN_FULL    = 2048;       // 259 x f32
 export const OFF_DIST_FULL   = 4096;       // 30 x f32
-export const OFF_STRIDES     = 4352;       // 24 x i32
+export const OFF_STRIDES     = 4352;       // 32 x i32
 export const OFF_DIST_TO_SYM = 8192;       // 32769 x u8 (ends 40961)
 export const OFF_BKT_MLEN    = 43008;      // 32 x i32 (128 B)
 export const OFF_BKT_MDIST   = 43264;      // 32 x i32 (128 B)
@@ -433,7 +433,8 @@ function compileWasmModule() {
     f0.i32c(255).and().set(b0);
     f0.get(b012).i32c(8).shrU().i32c(255).and().set(b1);
     f0.get(b012).i32c(16).shrU().set(b2);
-    f0.get(b0).i32c(31).mul().get(b1).add().i32c(31).mul().get(b2).add().i32c(65535).and().set(h3);
+    // Multiplicative Fibonacci 24-bit -> 16-bit hash: eliminates mod-31 signed-residual collisions!
+    f0.get(b012).i32c(-1640531527).mul().i32c(16).shrU().set(h3);
 
     f0.get(i).i32c(32768).sub().tee(minPos).i32c(0).ltS().if_(() => {
       f0.i32c(0).set(minPos);
@@ -1208,7 +1209,7 @@ export function getWasmCore(distToSym, lenBase, lenToSym, lenToExtra, distExtra)
     lenFull: new Float32Array(buf, OFF_LEN_FULL, 259),
     bktCost: new Float32Array(buf, OFF_BKT_COST, 29),
     distFull: new Float32Array(buf, OFF_DIST_FULL, 31),
-    strides: new Int32Array(buf, OFF_STRIDES, 24),
+    strides: new Int32Array(buf, OFF_STRIDES, 32),
     litFreq: new Uint32Array(buf, OFF_LIT_FREQ, 286),
     distFreq: new Uint32Array(buf, OFF_DIST_FREQ, 30),
     extraOut: new Int32Array(buf, OFF_EXTRA_OUT, 1),
