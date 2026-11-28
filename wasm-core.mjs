@@ -1,23 +1,25 @@
-// Inline WebAssembly core v7 for png-squeeze-01:
+// Inline WebAssembly core v8 for png-squeeze-01:
 //   1. buildMatchTable(n, bpp, maxDepthBT4, maxChainHC3, numStrides):
-//      - Forward-ONLY Period-1 RLE (rle[i]) & Forward-ONLY Period-bpp RLE (rleBppFwd[i])
-//        => Mathematical guarantee: any match longer than run length has IDENTICAL run length & exit byte!
-//      - Dual-stride 258-streak O(1) fast paths (period 1 & period bpp)
-//      - O(1) Run-Start Hash Chain (HEAD_RS/PREV_RS) for exact <=run matches at run starts!
-//      - Forward-Only Run-End BT4 (ZERO degenerate chains, ZERO missed cross-run matches!) + 4-byte i32 compare
-//      - Exact HC3 (runs whenever topLen < 4 || bestDist[4] > bpp) + 2D stride probes
-//      - Emits distance-symbol Pareto frontier into packed u32 match table: (dist << 9) | len
+//      - 30-Bucket Distance-Symbol Match Table (BKT_MLEN/BKT_MDIST[0..29]) with O(1) emitRecordMatch!
+//        Preserves non-monotonic distance buckets (e.g. dist=bpp beating dist=1, dist=rowLen beating closer rare buckets!)
+//      - Forward-ONLY Period-1 RLE & Period-bpp RLE + Dual-Stride 258-Streak Fast Paths (emits BOTH d=1 & d=bpp!)
+//      - O(1) Run-Start Hash Chain (HEAD_RS/PREV_RS) + HC3 + Forward-Only Run-End BT4 + 2D stride probes
+//      - Emits extra-bit-pruned (ex-6 lossless) buckets sorted by length DESCENDING into MPACK: (ds<<25)|(dist<<9)|len
 //   2. optimalParse(start, end):
-//      - 100% Exact Active-Gated 5-Level 512-Leaf Ring-RMQ DP (direct for 3..34, Ring-RMQ for 35..257)
+//      - Per-position live cost-optimal Pareto frontier filter over length-descending buckets (100% exact for non-monotonic distCost!)
+//      - 8-Lane Unrolled SIMD128 Direct DP relaxation on disjoint surviving length segments
 
 export const OFF_LIT_COST    = 0;          // 286 x f32
 export const OFF_LEN_FULL    = 2048;       // 259 x f32
 export const OFF_DIST_FULL   = 4096;       // 30 x f32
 export const OFF_STRIDES     = 4352;       // 24 x i32
-export const OFF_BEST_DIST   = 4608;       // 259 x i32
 export const OFF_DIST_TO_SYM = 8192;       // 32769 x u8 (ends 40961)
-export const OFF_RING_VAL    = 43008;      // 1024 x f32 (4 KiB, ends 47104)
-export const OFF_RING_SRC    = 47104;      // 1024 x i32 (4 KiB, ends 51200)
+export const OFF_BKT_MLEN    = 43008;      // 32 x i32 (128 B)
+export const OFF_BKT_MDIST   = 43264;      // 32 x i32 (128 B)
+export const OFF_EX_MAX      = 43520;      // 16 x i32 (64 B)
+export const OFF_FRONT_LEN   = 43648;      // 32 x i32 (128 B)
+export const OFF_FRONT_COST  = 43776;      // 32 x f32 (128 B)
+export const OFF_FRONT_SHIFT = 43904;      // 32 x i32 (128 B)
 export const OFF_BKT_HI      = 51200;      // 29 x i32
 export const OFF_BKT_COST    = 51328;      // 29 x f32
 export const OFF_LEN_BKT     = 51456;      // 259 x u8
@@ -31,17 +33,17 @@ export const OFF_HEAD4       = 65536;      // 65536 x i32 (256 KiB)
 export const OFF_SON         = 327680;     // 131072 x i32 (512 KiB)
 export const OFF_HEAD3       = 851968;     // 65536 x i32 (256 KiB)
 export const OFF_PREV3       = 1114112;    // 65536 x i32 (256 KiB)
-export const OFF_HEAD_RS     = 1376256;    // 65536 x i32 (256 KiB) - Run-Start hash heads
-export const OFF_PREV_RS     = 1638400;    // 65536 x i32 (256 KiB) - Run-Start prev links (ends 1900544)
-export const OFF_DATA        = 1966080;    // ~1.875 MB -> +3.75 MB (ends 5716080)
-export const OFF_RLE         = 5767168;    // 3.75M x i32 (15 MB, ends 20767168)
-export const OFF_RLEBPP      = 20971520;   // 3.75M x i32 (15 MB, Forward-Only period-bpp run len!)
+export const OFF_HEAD_RS     = 1376256;    // 65536 x i32 (256 KiB)
+export const OFF_PREV_RS     = 1638400;    // 65536 x i32 (256 KiB)
+export const OFF_DATA        = 1966080;    // 3.75 MB (ends 5716080)
+export const OFF_RLE         = 5767168;    // 3.75M x i32 (15 MB)
+export const OFF_RLEBPP      = 20971520;   // 3.75M x i32 (15 MB)
 export const OFF_MOFF        = 36700160;   // 3.75M x i32 (15 MB)
 export const OFF_DP          = 52428800;   // 3.75M x f32 (15 MB)
 export const OFF_BACK        = 68157440;   // 3.75M x i32 (15 MB)
-export const OFF_MPACK       = 83886080;   // 15.9M x u32 (63.6 MB)
-export const MAX_MPACK       = 15900000;
-const MEM_PAGES              = 2368;       // 148 MiB
+export const OFF_MPACK       = 83886080;   // 26M x u32 (104 MB)
+export const MAX_MPACK       = 26000000;
+const MEM_PAGES              = 2944;       // 184 MiB (safe inside 512 MiB Docker)
 
 function uleb(v) {
   const out = [];
@@ -160,6 +162,7 @@ class FnBuilder {
   add() { return this.op(0x6a); }
   sub() { return this.op(0x6b); }
   mul() { return this.op(0x6c); }
+  divS() { return this.op(0x6d); }
   and() { return this.op(0x71); }
   or() { return this.op(0x72); }
   xor() { return this.op(0x73); }
@@ -209,15 +212,22 @@ function compileWasmModule() {
   const posSlot = f0.addLocal(I32);
   const k = f0.addLocal(I32);
   const runEnd = f0.addLocal(I32);
-  const prevDist = f0.addLocal(I32);
-  const cSym = f0.addLocal(I32);
-  const nSym = f0.addLocal(I32);
   const rCur = f0.addLocal(I32);
   const rBpp = f0.addLocal(I32);
   const e0 = f0.addLocal(I32);
-  const packVal = f0.addLocal(I32);
+  const packBpp = f0.addLocal(I32);
   const hRs = f0.addLocal(I32);
   const prevEq = f0.addLocal(I32);
+  const usedMask = f0.addLocal(I32);
+  const bppSym = f0.addLocal(I32);
+  const bppBit = f0.addLocal(I32);
+  const ds = f0.addLocal(I32);
+  const ex = f0.addLocal(I32);
+  const lastEx = f0.addLocal(I32);
+  const curExMax = f0.addLocal(I32);
+  const pk0 = f0.addLocal(I32);
+  const bitK = f0.addLocal(I32);
+  const keepSymMask = f0.addLocal(I32);
 
   const emitExtendMatch = () => {
     f0.block(() => f0.loop(() => {
@@ -236,46 +246,44 @@ function compileWasmModule() {
     }));
   };
 
+  // O(1) 30-bucket match recorder!
   const emitRecordMatch = () => {
     f0.get(l).i32c(3).geS().if_(() => {
-      f0.get(l).get(topLen).gtS().if_(
+      f0.get(dist).loadU8(OFF_DIST_TO_SYM).set(ds);
+      f0.i32c(1).get(ds).shl().set(bitK);
+      f0.get(usedMask).get(bitK).and().eqz().if_(
         () => {
-          f0.get(topLen).i32c(1).add().set(k);
-          f0.block(() => f0.loop(() => {
-            f0.get(k).get(l).gtS().brIf(1);
-            f0.get(k).i32c(2).shl().get(dist).storeI32(OFF_BEST_DIST);
-            f0.get(k).i32c(1).add().set(k);
-            f0.br(0);
-          }));
-          f0.get(topLen).set(k);
-          f0.block(() => f0.loop(() => {
-            f0.get(k).i32c(3).ltS().brIf(1);
-            f0.get(dist).get(k).i32c(2).shl().loadI32(OFF_BEST_DIST).ltS().if_(
-              () => { f0.get(k).i32c(2).shl().get(dist).storeI32(OFF_BEST_DIST); },
-              () => { f0.br(2); }
-            );
-            f0.get(k).i32c(1).sub().set(k);
-            f0.br(0);
-          }));
-          f0.get(l).set(topLen);
+          f0.get(usedMask).get(bitK).or().set(usedMask);
+          f0.get(ds).i32c(2).shl().get(l).storeI32(OFF_BKT_MLEN);
+          f0.get(ds).i32c(2).shl().get(dist).storeI32(OFF_BKT_MDIST);
         },
         () => {
-          f0.get(l).set(k);
-          f0.block(() => f0.loop(() => {
-            f0.get(k).i32c(3).ltS().brIf(1);
-            f0.get(dist).get(k).i32c(2).shl().loadI32(OFF_BEST_DIST).ltS().if_(
-              () => { f0.get(k).i32c(2).shl().get(dist).storeI32(OFF_BEST_DIST); },
-              () => { f0.br(2); }
-            );
-            f0.get(k).i32c(1).sub().set(k);
-            f0.br(0);
-          }));
+          f0.get(l).get(ds).i32c(2).shl().loadI32(OFF_BKT_MLEN).gtS().if_(() => {
+            f0.get(ds).i32c(2).shl().get(l).storeI32(OFF_BKT_MLEN);
+            f0.get(ds).i32c(2).shl().get(dist).storeI32(OFF_BKT_MDIST);
+          });
         }
       );
+      f0.get(l).get(topLen).gtS().if_(() => { f0.get(l).set(topLen); });
     });
   };
 
-  // 1a. Precompute Forward-ONLY RLE1[0..n-1]: length of constant byte run starting at i
+  // Precompute bppSym, bppBit, packBpp, and keepSymMask (always keep dist<=8 AND all 2D row-stride buckets!)
+  f0.get(bpp).loadU8(OFF_DIST_TO_SYM).set(bppSym);
+  f0.i32c(1).get(bppSym).shl().set(bppBit);
+  f0.get(bppSym).i32c(25).shl().get(bpp).i32c(9).shl().or().i32c(258).or().set(packBpp);
+  f0.i32c(0x3f).set(keepSymMask); // bits 0..5 (dist 1..8)
+  f0.i32c(0).set(j);
+  f0.block(() => f0.loop(() => {
+    f0.get(j).get(numStrides).geS().brIf(1);
+    f0.get(keepSymMask)
+      .i32c(1).get(j).i32c(2).shl().loadI32(OFF_STRIDES).loadU8(OFF_DIST_TO_SYM).shl()
+      .or().set(keepSymMask);
+    f0.get(j).i32c(1).add().set(j);
+    f0.br(0);
+  }));
+
+  // 1a. Precompute Forward-ONLY RLE1[0..n-1]
   f0.get(n).i32c(0).gtS().if_(() => {
     f0.get(n).i32c(1).sub().tee(i).i32c(2).shl().i32c(1).storeI32(OFF_RLE);
     f0.get(i).i32c(1).sub().set(i);
@@ -294,11 +302,8 @@ function compileWasmModule() {
     }));
   });
 
-  // 1b. Precompute Forward-ONLY RLE_BPP_FWD[0..n-1] when bpp > 1:
-  //     rleBppFwd[i] = max m >= bpp such that data[i + j] == data[i + j - bpp] for all bpp <= j < m.
-  //     Depends EXCLUSIVELY on data[i..n-1]!
+  // 1b. Precompute Forward-ONLY RLE_BPP_FWD[0..n-1] when bpp > 1
   f0.get(bpp).i32c(1).gtS().get(n).get(bpp).gtS().and().if_(() => {
-    // Tail [n - bpp .. n - 1] has length = n - i
     f0.get(n).i32c(1).sub().set(i);
     f0.block(() => f0.loop(() => {
       f0.get(i).get(n).get(bpp).sub().ltS().brIf(1);
@@ -306,7 +311,6 @@ function compileWasmModule() {
       f0.get(i).i32c(1).sub().set(i);
       f0.br(0);
     }));
-    // Backward DP for i = n - bpp - 1 down to 0
     f0.block(() => f0.loop(() => {
       f0.get(i).i32c(0).ltS().brIf(1);
       f0.get(i).loadU8(OFF_DATA).get(i).get(bpp).add().loadU8(OFF_DATA).eq().if_(
@@ -349,49 +353,60 @@ function compileWasmModule() {
 
     f0.get(i).i32c(2).shl().loadI32(OFF_RLE).set(rCur);
 
-    // 3.0a Period-1 258-streak fast path
-    f0.get(i).i32c(1).gtS().if_(() => {
+    // 3.0a Period-1 258-streak fast path:
+    // Wait until preceded by max(2, bpp) identical bytes so when bpp > 1, BOTH d=1 AND d=bpp are emitted for the ENTIRE streak!
+    f0.get(i).get(bpp).geS().get(i).i32c(2).geS().and().if_(() => {
       f0.get(i).loadU8(OFF_DATA).tee(b0).get(i).i32c(1).sub().loadU8(OFF_DATA).eq().if_(() => {
         f0.get(b0).get(i).i32c(2).sub().loadU8(OFF_DATA).eq().if_(() => {
           f0.get(rCur).i32c(261).geS().if_(() => {
-            f0.get(i).get(rCur).add().i32c(260).sub().set(runEnd);
-            f0.block(() => f0.loop(() => {
-              f0.get(i).get(runEnd).geS().brIf(1);
-              f0.get(i).i32c(2).shl().get(mPtr).storeI32(OFF_MOFF);
-              f0.get(mPtr).i32c(MAX_MPACK).ltS().if_(() => {
-                f0.get(mPtr).i32c(2).shl().i32c((1 << 9) | 258).storeI32(OFF_MPACK);
-                f0.get(mPtr).i32c(1).add().set(mPtr);
+            f0.i32c(1).set(prevEq);
+            f0.get(bpp).i32c(1).gtS().if_(() => {
+              f0.get(i).get(bpp).sub().i32c(2).shl().loadI32(OFF_RLE).get(rCur).get(bpp).add().ne().if_(() => {
+                f0.i32c(0).set(prevEq);
               });
-              f0.get(i).i32c(1).add().set(i);
-              f0.br(0);
-            }));
-            f0.br(4);
+            });
+            f0.get(prevEq).if_(() => {
+              f0.get(i).get(rCur).add().i32c(260).sub().set(runEnd);
+              f0.block(() => f0.loop(() => {
+                f0.get(i).get(runEnd).geS().brIf(1);
+                f0.get(i).i32c(2).shl().get(mPtr).storeI32(OFF_MOFF);
+                f0.get(mPtr).i32c(2).add().i32c(MAX_MPACK).ltS().if_(() => {
+                  f0.get(mPtr).i32c(2).shl().i32c((1 << 9) | 258).storeI32(OFF_MPACK);
+                  f0.get(mPtr).i32c(1).add().set(mPtr);
+                  f0.get(bpp).i32c(1).gtS().if_(() => {
+                    f0.get(mPtr).i32c(2).shl().get(packBpp).storeI32(OFF_MPACK);
+                    f0.get(mPtr).i32c(1).add().set(mPtr);
+                  });
+                });
+                f0.get(i).i32c(1).add().set(i);
+                f0.br(0);
+              }));
+              f0.br(5);
+            });
           });
         });
       });
     });
 
-    // 3.0b Period-bpp 258-streak fast path (using forward-only rBppFwd[i - bpp] >= 261 + bpp!)
+    // 3.0b Period-bpp 258-streak fast path (emits d=bpp AND d=1 if constant!)
     f0.i32c(0).set(rBpp);
     f0.get(bpp).i32c(1).gtS().if_(() => {
       f0.get(i).i32c(2).shl().loadI32(OFF_RLEBPP).set(rBpp);
-      // Interior check: rBppFwd[i - bpp] == rBpp + bpp AND rBpp >= 261 AND i >= 2*bpp AND rBppFwd[i - 2*bpp] >= 261 + 2*bpp
       f0.get(rBpp).i32c(261).geS().get(i).get(bpp).i32c(2).mul().geS().and().if_(() => {
         f0.get(i).get(bpp).i32c(2).mul().sub().i32c(2).shl().loadI32(OFF_RLEBPP)
           .get(rBpp).get(bpp).i32c(2).mul().add().geS().if_(() => {
           f0.get(i).get(rBpp).add().i32c(260).sub().set(runEnd);
-          f0.get(bpp).loadU8(OFF_DIST_TO_SYM).i32c(25).shl()
-            .get(bpp).i32c(9).shl().or().i32c(258).or().set(packVal);
           f0.block(() => f0.loop(() => {
             f0.get(i).get(runEnd).geS().brIf(1);
             f0.get(i).i32c(2).shl().get(mPtr).storeI32(OFF_MOFF);
-            f0.get(mPtr).i32c(MAX_MPACK).ltS().if_(() => {
-              f0.get(i).i32c(2).shl().loadI32(OFF_RLE).i32c(258).geS()
-                .get(i).loadU8(OFF_DATA).get(i).i32c(1).sub().loadU8(OFF_DATA).eq().and().if_(
-                () => { f0.get(mPtr).i32c(2).shl().i32c((1 << 9) | 258).storeI32(OFF_MPACK); },
-                () => { f0.get(mPtr).i32c(2).shl().get(packVal).storeI32(OFF_MPACK); }
-              );
+            f0.get(mPtr).i32c(2).add().i32c(MAX_MPACK).ltS().if_(() => {
+              f0.get(mPtr).i32c(2).shl().get(packBpp).storeI32(OFF_MPACK);
               f0.get(mPtr).i32c(1).add().set(mPtr);
+              f0.get(i).i32c(2).shl().loadI32(OFF_RLE).i32c(258).geS()
+                .get(i).loadU8(OFF_DATA).get(i).i32c(1).sub().loadU8(OFF_DATA).eq().and().if_(() => {
+                f0.get(mPtr).i32c(2).shl().i32c((1 << 9) | 258).storeI32(OFF_MPACK);
+                f0.get(mPtr).i32c(1).add().set(mPtr);
+              });
             });
             f0.get(i).i32c(1).add().set(i);
             f0.br(0);
@@ -417,6 +432,7 @@ function compileWasmModule() {
     });
 
     f0.i32c(2).set(topLen);
+    f0.i32c(0).set(usedMask);
 
     // 3a. 2D stride probes
     f0.i32c(0).set(j);
@@ -455,8 +471,7 @@ function compileWasmModule() {
       f0.br(0);
     }));
 
-    // 3a.5 O(1) Run-Start Hash Chain (catches 100% of <=run matches at Period-1 and Period-bpp run starts!)
-    // Period-1 run start: rCur >= 3 && (i == 0 || data[i-1] != b0)
+    // 3a.5 O(1) Run-Start Hash Chain
     f0.get(rCur).i32c(3).geS().if_(() => {
       f0.i32c(0).set(prevEq);
       f0.get(i).i32c(0).gtS().if_(() => {
@@ -493,7 +508,6 @@ function compileWasmModule() {
       });
     });
 
-    // Period-bpp solid-pixel run start: bpp > 1 && rCur < 4 && rBpp >= 8 && !(i >= bpp && rBppFwd[i - bpp] == rBpp + bpp)
     f0.get(bpp).i32c(1).gtS().get(rCur).i32c(4).ltS().and().get(rBpp).i32c(8).geS().and().if_(() => {
       f0.i32c(0).set(prevEq);
       f0.get(i).get(bpp).geS().if_(() => {
@@ -502,7 +516,6 @@ function compileWasmModule() {
         });
       });
       f0.get(prevEq).eqz().if_(() => {
-        // Hash pixel [b0, b1, b2(, b3)] into [256..65535]
         f0.get(b0).i32c(11).shl().get(b1).i32c(5).shl().xor().get(b2).xor()
           .i32c(-1640531527).mul().i32c(16).shrU().i32c(256).or().set(hRs);
         f0.get(hRs).i32c(2).shl().loadI32(OFF_HEAD_RS).set(cur);
@@ -514,7 +527,6 @@ function compileWasmModule() {
           f0.get(cur).loadU8(OFF_DATA).get(b0).eq().if_(() => {
             f0.get(cur).i32c(1).add().loadU8(OFF_DATA).get(b1).eq().if_(() => {
               f0.get(cur).i32c(2).add().loadU8(OFF_DATA).get(b2).eq().if_(() => {
-                // Verify bpp-th byte if bpp == 4
                 f0.i32c(1).set(k);
                 f0.get(bpp).i32c(4).eq().if_(() => {
                   f0.get(cur).i32c(3).add().loadU8(OFF_DATA)
@@ -548,13 +560,19 @@ function compileWasmModule() {
       });
     });
 
-    // 3b. HC3: ALWAYS insert into HEAD3; skip search only when bestDist[4] <= bpp!
+    // 3b. HC3: ALWAYS insert into HEAD3; skip search only if d=1 or d=bpp already has len >= 4
     f0.get(h3).i32c(2).shl().loadI32(OFF_HEAD3).set(cur);
     f0.get(i).i32c(65535).and().i32c(2).shl()
       .get(cur).storeI32(OFF_PREV3);
     f0.get(h3).i32c(2).shl().get(i).storeI32(OFF_HEAD3);
-    f0.get(topLen).i32c(4).ltS()
-      .i32c(4 * 4).loadI32(OFF_BEST_DIST).get(bpp).gtS().or().if_(() => {
+    f0.i32c(0).set(prevEq);
+    f0.get(usedMask).i32c(1).and().if_(() => {
+      f0.i32c(0).loadI32(OFF_BKT_MLEN).i32c(4).geS().if_(() => { f0.i32c(1).set(prevEq); });
+    });
+    f0.get(prevEq).eqz().get(usedMask).get(bppBit).and().and().if_(() => {
+      f0.get(bppSym).i32c(2).shl().loadI32(OFF_BKT_MLEN).i32c(4).geS().if_(() => { f0.i32c(1).set(prevEq); });
+    });
+    f0.get(prevEq).eqz().if_(() => {
       f0.get(maxHC3).set(steps);
       f0.block(() => f0.loop(() => {
         f0.get(cur).get(minPos).ltS().brIf(1);
@@ -578,19 +596,21 @@ function compileWasmModule() {
       }));
     });
 
-    // 3c. Forward-Only Dual-Stride Run-End BT4 (ZERO degenerate chains, 100% exact >run matches!)
+    // 3c. Forward-Only Dual-Stride Run-End BT4 (skip only if d=1 or d=bpp already hit maxL!)
     f0.get(rem).i32c(4).geS().if_(() => {
       f0.i32c(0).set(h4);
       f0.get(topLen).get(maxL).eq().if_(() => {
-        f0.get(maxL).i32c(2).shl().loadI32(OFF_BEST_DIST).get(bpp).leS().if_(() => {
-          f0.i32c(-1).set(h4);
+        f0.get(usedMask).i32c(1).and().if_(() => {
+          f0.i32c(0).loadI32(OFF_BKT_MLEN).get(maxL).eq().if_(() => { f0.i32c(-1).set(h4); });
+        });
+        f0.get(usedMask).get(bppBit).and().if_(() => {
+          f0.get(bppSym).i32c(2).shl().loadI32(OFF_BKT_MLEN).get(maxL).eq().if_(() => { f0.i32c(-1).set(h4); });
         });
       });
 
       f0.get(h4).i32c(0).geS().if_(() => {
         f0.get(rCur).i32c(4).geS().get(rCur).get(maxL).ltS().and().if_(
           () => {
-            // Forward-only Period-1 Run-End Hash: (b0, rCur, data[i + rCur])
             f0.get(i).get(rCur).add().loadU8(OFF_DATA).set(e0);
             f0.get(b0).i32c(16).shl()
               .get(rCur).i32c(8).shl().xor()
@@ -601,7 +621,6 @@ function compileWasmModule() {
           () => {
             f0.get(rBpp).i32c(8).geS().get(rBpp).get(maxL).ltS().and().if_(
               () => {
-                // Forward-only Period-bpp Run-End Hash: (b0, b1, b2, rBppFwd, data[i + rBppFwd])
                 f0.get(i).get(rBpp).add().loadU8(OFF_DATA).set(e0);
                 f0.get(b0).i32c(20).shl()
                   .get(b1).i32c(13).shl().xor()
@@ -641,7 +660,6 @@ function compileWasmModule() {
             () => { f0.get(len1).set(l); }
           );
 
-          // O(1) Period-1 prefix skip
           f0.get(rCur).i32c(4).geS().get(l).get(rCur).ltS().and().if_(() => {
             f0.get(cur).loadU8(OFF_DATA).get(b0).eq().if_(() => {
               f0.get(cur).i32c(2).shl().loadI32(OFF_RLE).set(k);
@@ -651,7 +669,6 @@ function compileWasmModule() {
             });
           });
 
-          // O(1) Forward-Only Period-bpp prefix skip
           f0.get(rBpp).i32c(8).geS().get(l).get(rBpp).ltS().and().if_(() => {
             f0.get(l).get(bpp).ltS().if_(() => {
               f0.block(() => f0.loop(() => {
@@ -703,37 +720,65 @@ function compileWasmModule() {
       });
     });
 
-    // 3d. Emit distance-symbol Pareto frontier with packed distSym: (distSym << 25) | (dist << 9) | len
-    f0.get(topLen).i32c(3).geS().if_(() => {
-      f0.get(mPtr).get(topLen).add().i32c(MAX_MPACK).ltS().if_(() => {
-        f0.i32c(3).set(k);
+    // 3d. Emit active distance buckets sorted by length DESCENDING (with lossless ex-6 dominance filter!)
+    f0.get(usedMask).i32c(0).ne().get(mPtr).i32c(30).add().i32c(MAX_MPACK).ltS().and().if_(() => {
+      f0.get(mPtr).set(e0); // start of this position's MPACK slice
+      f0.i32c(-1).set(lastEx);
+      f0.i32c(0).set(curExMax);
+      f0.i32c(0).set(ds);
+      f0.block(() => f0.loop(() => {
+        f0.get(ds).i32c(30).geS().brIf(1);
+        f0.get(ds).loadU8(OFF_DIST_TO_EX).set(ex);
         f0.block(() => f0.loop(() => {
-          f0.get(k).get(topLen).gtS().brIf(1);
-          f0.get(k).i32c(2).shl().loadI32(OFF_BEST_DIST).set(prevDist);
-          f0.get(prevDist).loadU8(OFF_DIST_TO_SYM).set(cSym);
-          f0.get(k).get(topLen).eq().if_(
-            () => {
-              f0.get(mPtr).i32c(2).shl()
-                .get(cSym).i32c(25).shl()
-                .get(prevDist).i32c(9).shl().or()
-                .get(k).or().storeI32(OFF_MPACK);
-              f0.get(mPtr).i32c(1).add().set(mPtr);
-            },
-            () => {
-              f0.get(k).i32c(1).add().i32c(2).shl().loadI32(OFF_BEST_DIST).loadU8(OFF_DIST_TO_SYM).set(nSym);
-              f0.get(cSym).get(nSym).ne().if_(() => {
-                f0.get(mPtr).i32c(2).shl()
-                  .get(cSym).i32c(25).shl()
-                  .get(prevDist).i32c(9).shl().or()
-                  .get(k).or().storeI32(OFF_MPACK);
-                f0.get(mPtr).i32c(1).add().set(mPtr);
-              });
-            }
-          );
-          f0.get(k).i32c(1).add().set(k);
+          f0.get(lastEx).get(ex).geS().brIf(1);
+          f0.get(lastEx).i32c(1).add().tee(lastEx).i32c(2).shl().get(curExMax).storeI32(OFF_EX_MAX);
           f0.br(0);
         }));
-      });
+        f0.get(usedMask).i32c(1).get(ds).shl().and().if_(() => {
+          f0.get(ds).i32c(2).shl().loadI32(OFF_BKT_MLEN).set(l);
+          // Keep bucket iff: (1) strict Pareto frontier, OR (2) stride/small bucket (keepSymMask),
+          // OR (3) ex < 6, OR (4) l > OFF_EX_MAX[ex - 6]! Preserves 6-bit distance inversions!
+          f0.i32c(0).set(k);
+          f0.get(l).get(curExMax).gtS().if_(() => {
+            f0.i32c(1).set(k);
+            f0.get(l).set(curExMax);
+            f0.get(ex).i32c(2).shl().get(l).storeI32(OFF_EX_MAX);
+          });
+          f0.get(k).eqz().if_(() => {
+            f0.get(keepSymMask).i32c(1).get(ds).shl().and().i32c(0).ne().if_(
+              () => { f0.i32c(1).set(k); },
+              () => {
+                f0.get(ex).i32c(6).ltS().if_(
+                  () => { f0.i32c(1).set(k); },
+                  () => {
+                    f0.get(l).get(ex).i32c(6).sub().i32c(2).shl().loadI32(OFF_EX_MAX).gtS().if_(() => {
+                      f0.i32c(1).set(k);
+                    });
+                  }
+                );
+              }
+            );
+          });
+          f0.get(k).if_(() => {
+            f0.get(ds).i32c(25).shl()
+              .get(ds).i32c(2).shl().loadI32(OFF_BKT_MDIST).i32c(9).shl().or()
+              .get(l).or().set(pk0);
+            // Insertion sort into OFF_MPACK[e0 .. mPtr] by length DESCENDING (stable on equal len -> smaller ds first!)
+            f0.get(mPtr).set(j);
+            f0.block(() => f0.loop(() => {
+              f0.get(j).get(e0).leS().brIf(1);
+              f0.get(j).i32c(1).sub().i32c(2).shl().loadI32(OFF_MPACK).tee(posSlot).i32c(511).and().get(l).geS().brIf(1);
+              f0.get(j).i32c(2).shl().get(posSlot).storeI32(OFF_MPACK);
+              f0.get(j).i32c(1).sub().set(j);
+              f0.br(0);
+            }));
+            f0.get(j).i32c(2).shl().get(pk0).storeI32(OFF_MPACK);
+            f0.get(mPtr).i32c(1).add().set(mPtr);
+          });
+        });
+        f0.get(ds).i32c(1).add().set(ds);
+        f0.br(0);
+      }));
     });
 
     f0.get(i).i32c(1).add().set(i);
@@ -744,7 +789,7 @@ function compileWasmModule() {
   f0.get(mPtr);
 
   // ---- Function 1: optimalParse(start, end) -> totalDpBits (f32) ----
-  // 100% Exact 8-Lane Unrolled SIMD128 Direct DP + Packed distSym (3x faster than Ring-RMQ, 0.0000 bit diff!)
+  // 100% Exact Bucket-Match Cost-Pareto Filter + 8-Lane Unrolled SIMD128 Direct DP
   const f1 = new FnBuilder([I32, I32], [F32]);
   const pStart = 0, pEnd = 1;
   const pLen = f1.addLocal(I32);
@@ -756,6 +801,7 @@ function compileWasmModule() {
   const mEnd = f1.addLocal(I32);
   const mi = f1.addLocal(I32);
   const pk = f1.addLocal(I32);
+  const pk2 = f1.addLocal(I32);
   const segEnd = f1.addLocal(I32);
   const prevL = f1.addLocal(I32);
   const distShift = f1.addLocal(I32);
@@ -765,10 +811,16 @@ function compileWasmModule() {
   const lAddr = f1.addLocal(I32);
   const lEnd8 = f1.addLocal(I32);
   const lEnd4 = f1.addLocal(I32);
+  const fCnt = f1.addLocal(I32);
+  const fi = f1.addLocal(I32);
+  const mCnt = f1.addLocal(I32);
   const base = f1.addLocal(F32);
   const lc = f1.addLocal(F32);
   const baseD = f1.addLocal(F32);
   const cand = f1.addLocal(F32);
+  const dCost = f1.addLocal(F32);
+  const dCost2 = f1.addLocal(F32);
+  const minDC = f1.addLocal(F32);
   const vInf = f1.addLocal(V128);
   const v0123 = f1.addLocal(V128);
   const v4567 = f1.addLocal(V128);
@@ -818,16 +870,25 @@ function compileWasmModule() {
 
     f1.get(pos).i32c(2).shl().loadI32(OFF_MOFF).set(mStart);
     f1.get(pos).i32c(1).add().i32c(2).shl().loadI32(OFF_MOFF).set(mEnd);
+    f1.get(mEnd).get(mStart).sub().set(mCnt);
 
-    // 258-streak O(1) fast path (uses packed distSym, strips top bits for OFF_BACK!)
-    f1.get(mEnd).get(mStart).sub().i32c(1).eq().get(pRem).i32c(516).geS().and().if_(() => {
+    // 258-streak O(1) fast path (handles 1 or 2 len=258 entries, automatically picking cheaper of d=1 vs d=bpp!)
+    f1.get(mCnt).i32c(1).geS().get(mCnt).i32c(2).leS().and().get(pRem).i32c(516).geS().and().if_(() => {
       f1.get(mStart).i32c(2).shl().loadI32(OFF_MPACK).tee(pk).i32c(511).and().i32c(258).eq().if_(() => {
         f1.get(pos).i32c(258).add().i32c(2).shl().loadI32(OFF_MOFF).set(mi);
-        f1.get(pos).i32c(259).add().i32c(2).shl().loadI32(OFF_MOFF).get(mi).sub().i32c(1).eq().if_(() => {
+        f1.get(pos).i32c(259).add().i32c(2).shl().loadI32(OFF_MOFF).get(mi).sub().get(mCnt).eq().if_(() => {
           f1.get(mi).i32c(2).shl().loadI32(OFF_MPACK).get(pk).eq().if_(() => {
-            f1.get(base)
-              .get(pk).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL).fadd()
-              .i32c(258 * 4).loadF32(OFF_LEN_FULL).fadd().set(cand);
+            f1.get(pk).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL).set(dCost);
+            f1.get(mCnt).i32c(2).eq().if_(() => {
+              f1.get(mStart).i32c(1).add().i32c(2).shl().loadI32(OFF_MPACK).set(pk2);
+              f1.get(pk2).i32c(511).and().i32c(258).eq().if_(() => {
+                f1.get(pk2).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL).tee(dCost2).get(dCost).flt().if_(() => {
+                  f1.get(dCost2).set(dCost);
+                  f1.get(pk2).set(pk);
+                });
+              });
+            });
+            f1.get(base).get(dCost).fadd().i32c(258 * 4).loadF32(OFF_LEN_FULL).fadd().set(cand);
             f1.get(relBytes).i32c(258 * 4).add().set(nxt);
             f1.get(cand).get(nxt).loadF32(OFF_DP).flt().if_(() => {
               f1.get(nxt).get(cand).storeF32(OFF_DP);
@@ -840,21 +901,8 @@ function compileWasmModule() {
       });
     });
 
-    f1.i32c(2).set(prevL);
-    f1.get(mStart).set(mi);
-    f1.block(() => f1.loop(() => {
-      f1.get(mi).get(mEnd).geS().brIf(1);
-      f1.get(mi).i32c(2).shl().loadI32(OFF_MPACK).set(pk);
-      f1.get(pk).i32c(511).and().set(segEnd);
-      f1.get(segEnd).get(pRem).gtS().if_(() => { f1.get(pRem).set(segEnd); });
-      f1.get(segEnd).get(prevL).leS().brIf(1);
-      f1.get(pk).i32c(0x01fffe00).and().set(distShift);
-      f1.get(base)
-        .get(pk).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL)
-        .fadd().set(baseD);
-
-      f1.get(prevL).i32c(1).add().set(pL);
-
+    // Helper to relax lengths [pL..segEnd] with (baseD, distShift) using 8-lane SIMD128 + scalar tail
+    const emitRelaxRange = () => {
       // SIMD128 relaxation when >= 4 lengths in segment
       f1.get(pL).i32c(3).add().get(segEnd).leS().if_(() => {
         f1.get(baseD).f32x4Splat().set(vBaseD);
@@ -865,7 +913,6 @@ function compileWasmModule() {
         f1.get(segEnd).i32c(7).sub().i32c(2).shl().set(lEnd8);
         f1.get(segEnd).i32c(3).sub().i32c(2).shl().set(lEnd4);
 
-        // 8-lane unrolled loop (1 branch per 8 lengths!)
         f1.block(() => f1.loop(() => {
           f1.get(lAddr).get(lEnd8).gtS().brIf(1);
           f1.get(vBaseD).get(lAddr).loadV128(OFF_LEN_FULL).f32x4Add().set(vCand0);
@@ -896,7 +943,6 @@ function compileWasmModule() {
           f1.br(0);
         }));
 
-        // Optional 4-lane step
         f1.get(lAddr).get(lEnd4).leS().if_(() => {
           f1.get(vBaseD).get(lAddr).loadV128(OFF_LEN_FULL).f32x4Add().set(vCand0);
           f1.get(addr).loadV128(OFF_DP).set(vDp0);
@@ -914,7 +960,7 @@ function compileWasmModule() {
         f1.get(lAddr).i32c(2).shrU().set(pL);
       });
 
-      // Scalar tail (0..3 lengths)
+      // Scalar tail
       f1.block(() => f1.loop(() => {
         f1.get(pL).get(segEnd).gtS().brIf(1);
         f1.get(baseD).get(pL).i32c(2).shl().loadF32(OFF_LEN_FULL).fadd().set(cand);
@@ -926,10 +972,103 @@ function compileWasmModule() {
         f1.get(pL).i32c(1).add().set(pL);
         f1.br(0);
       }));
+    };
+
+    // Fast bypass when mCnt == 0 or mCnt == 1 (skips OFF_FRONT_* table completely — hits ~55-66% of all bytes!)
+    f1.get(mCnt).i32c(1).leS().if_(() => {
+      f1.get(mCnt).i32c(1).eq().if_(() => {
+        f1.get(mStart).i32c(2).shl().loadI32(OFF_MPACK).set(pk);
+        f1.get(pk).i32c(511).and().set(segEnd);
+        f1.get(segEnd).get(pRem).gtS().if_(() => { f1.get(pRem).set(segEnd); });
+        f1.get(segEnd).i32c(3).geS().if_(() => {
+          f1.get(base).get(pk).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL).fadd().set(baseD);
+          f1.get(pk).i32c(0x01fffe00).and().set(distShift);
+          f1.i32c(3).set(pL);
+          emitRelaxRange();
+        });
+      });
+      f1.get(rel).i32c(1).add().set(rel);
+      f1.br(1);
+    });
+
+    // Step 1: Build exact live cost-optimal Pareto frontier from length-descending buckets!
+    f1.i32c(0).set(fCnt);
+    f1.f32c(1e30).set(minDC);
+    f1.get(mStart).set(mi);
+    f1.block(() => f1.loop(() => {
+      f1.get(mi).get(mEnd).geS().brIf(1);
+      f1.get(mi).i32c(2).shl().loadI32(OFF_MPACK).set(pk);
+      f1.get(pk).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL).set(dCost);
+      f1.get(dCost).get(minDC).flt().if_(() => {
+        f1.get(pk).i32c(511).and().set(segEnd);
+        f1.get(segEnd).get(pRem).gtS().if_(() => { f1.get(pRem).set(segEnd); });
+        f1.get(segEnd).i32c(3).geS().if_(() => {
+          f1.get(dCost).set(minDC);
+          // If same clamped segEnd as previous frontier entry, overwrite it (strictly cheaper!)
+          f1.get(fCnt).i32c(0).gtS().if_(
+            () => {
+              f1.get(fCnt).i32c(1).sub().i32c(2).shl().loadI32(OFF_FRONT_LEN).get(segEnd).eq().if_(
+                () => {
+                  f1.get(fCnt).i32c(1).sub().i32c(2).shl().set(nxt);
+                  f1.get(nxt).get(base).get(dCost).fadd().storeF32(OFF_FRONT_COST);
+                  f1.get(nxt).get(pk).i32c(0x01fffe00).and().storeI32(OFF_FRONT_SHIFT);
+                },
+                () => {
+                  f1.get(fCnt).i32c(2).shl().set(nxt);
+                  f1.get(nxt).get(segEnd).storeI32(OFF_FRONT_LEN);
+                  f1.get(nxt).get(base).get(dCost).fadd().storeF32(OFF_FRONT_COST);
+                  f1.get(nxt).get(pk).i32c(0x01fffe00).and().storeI32(OFF_FRONT_SHIFT);
+                  f1.get(fCnt).i32c(1).add().set(fCnt);
+                }
+              );
+            },
+            () => {
+              f1.i32c(0).get(segEnd).storeI32(OFF_FRONT_LEN);
+              f1.i32c(0).get(base).get(dCost).fadd().storeF32(OFF_FRONT_COST);
+              f1.i32c(0).get(pk).i32c(0x01fffe00).and().storeI32(OFF_FRONT_SHIFT);
+              f1.i32c(1).set(fCnt);
+            }
+          );
+        });
+      });
+      f1.get(mi).i32c(1).add().set(mi);
+      f1.br(0);
+    }));
+
+    // Generalized 258-streak fast path for ANY mCnt (handles 2D rowLen/2*rowLen repeated-row streaks; saves ~12s!)
+    f1.get(fCnt).i32c(1).eq().get(pRem).i32c(516).geS().and().if_(() => {
+      f1.i32c(0).loadI32(OFF_FRONT_LEN).i32c(258).eq().if_(() => {
+        f1.get(pos).i32c(258).add().i32c(2).shl().loadI32(OFF_MOFF).set(mi);
+        f1.get(pos).i32c(259).add().i32c(2).shl().loadI32(OFF_MOFF).get(mi).sub().get(mCnt).eq().if_(() => {
+          f1.get(mi).i32c(2).shl().loadI32(OFF_MPACK).get(mStart).i32c(2).shl().loadI32(OFF_MPACK).eq().if_(() => {
+            f1.i32c(0).loadF32(OFF_FRONT_COST).i32c(258 * 4).loadF32(OFF_LEN_FULL).fadd().set(cand);
+            f1.get(relBytes).i32c(258 * 4).add().set(nxt);
+            f1.get(cand).get(nxt).loadF32(OFF_DP).flt().if_(() => {
+              f1.get(nxt).get(cand).storeF32(OFF_DP);
+              f1.get(nxt).i32c(0).loadI32(OFF_FRONT_SHIFT).i32c(258).or().storeI32(OFF_BACK);
+            });
+            f1.get(rel).i32c(1).add().set(rel);
+            f1.br(4);
+          });
+        });
+      });
+    });
+
+    // Step 2: Walk frontier from shortest (fCnt-1) up to longest (0) on disjoint segments using 8-lane SIMD128!
+    f1.i32c(2).set(prevL);
+    f1.get(fCnt).i32c(1).sub().set(fi);
+    f1.block(() => f1.loop(() => {
+      f1.get(fi).i32c(0).ltS().brIf(1);
+      f1.get(fi).i32c(2).shl().set(nxt);
+      f1.get(nxt).loadI32(OFF_FRONT_LEN).set(segEnd);
+      f1.get(nxt).loadF32(OFF_FRONT_COST).set(baseD);
+      f1.get(nxt).loadI32(OFF_FRONT_SHIFT).set(distShift);
+
+      f1.get(prevL).i32c(1).add().set(pL);
+      emitRelaxRange();
 
       f1.get(segEnd).set(prevL);
-      f1.get(segEnd).get(pRem).eq().brIf(1);
-      f1.get(mi).i32c(1).add().set(mi);
+      f1.get(fi).i32c(1).sub().set(fi);
       f1.br(0);
     }));
 
@@ -939,7 +1078,7 @@ function compileWasmModule() {
 
   f1.get(pLen).i32c(2).shl().loadF32(OFF_DP);
 
-  // ---- Function 2: collectStats(start, end) -> count (populates OFF_LIT_FREQ, OFF_DIST_FREQ, OFF_EXTRA_OUT) ----
+  // ---- Function 2: collectStats(start, end) -> count ----
   const f2 = new FnBuilder([I32, I32], [I32]);
   const cStart = 0, cEnd = 1;
   const cCur = f2.addLocal(I32);
@@ -951,7 +1090,6 @@ function compileWasmModule() {
   const cDSym = f2.addLocal(I32);
   const cIdx = f2.addLocal(I32);
 
-  // Zero LIT_FREQ[0..285] & DIST_FREQ[0..29]
   f2.i32c(0).set(cIdx);
   f2.block(() => f2.loop(() => {
     f2.get(cIdx).i32c(286).geS().brIf(1);

@@ -24,24 +24,44 @@ function squeeze(rgba, width, height) {
     }
   }
 
-  // Deterministic budget scaling (zero wall-clock reads; targets <= 22s Docker 1-CPU = <= 32s cloud!)
-  const runList = (primary.form.bpp === 1 && cands.length >= 2) ? cands : [primary];
+  // Deterministic budget scaling (zero wall-clock reads; targets <= 26s Docker 1-CPU = <= 36s cloud!)
+  const runList = (primary.form.colourType === 3 && cands.length >= 2) ? cands : [primary];
   for (let ci = 0; ci < runList.length; ci++) {
     const c = runList[ci];
     const isSmall = c.raw.length <= 1200000;
+    let paletteOpt = null;
+    if (c.form.colourType === 3 && c.form.plte) {
+      let canPermute = true, hasFilter2 = false;
+      for (let y = 0; y < height; y++) {
+        const ft = c.choices[y];
+        if (ft === 0) continue;
+        if (ft === 2) {
+          hasFilter2 = true;
+          const off = y * c.rowLen + 1;
+          for (let x = 0; x < width; x++) if (c.raw[off + x] !== 0) { canPermute = false; break; }
+          if (!canPermute) break;
+        } else { canPermute = false; break; }
+      }
+      if (canPermute) {
+        paletteOpt = { nColors: c.form.nColors, plte: c.form.plte, trnsLen: c.form.trns ? c.form.trns.length : 0, canPermute: true, hasFilter2 };
+      }
+    }
     const defBytes = deflateOptimal(c.raw, {
       rowLen: c.rowLen,
       bpp: c.form.bpp,
       filterChoices: c.choices,
       structuralCuts: c.structuralCuts,
-      maxDepthBT4: isSmall ? (ci === 0 ? 144 : 96) : (c.form.bpp === 4 ? 96 : 64),
-      maxChainHC3: isSmall ? (ci === 0 ? 64 : 32) : (c.form.bpp === 4 ? 20 : 16),
-      globalIters: 2,
-      blockIters: isSmall ? (ci === 0 ? 7 : 6) : 5,
+      maxDepthBT4: isSmall ? (ci === 0 ? 80 : 64) : 64,
+      maxChainHC3: isSmall ? (ci === 0 ? 96 : 48) : (c.form.bpp === 4 ? 20 : 16),
+      globalIters: isSmall ? 4 : 3,
+      blockIters: isSmall ? (ci === 0 ? 12 : 9) : 10,
       twoPassSplit: true,
+      paletteOpt,
     });
-    const zlibStream = wrapZlib(c.raw, defBytes);
-    const pngOpt = encodePng(width, height, c.form, zlibStream);
+    const useRaw = (paletteOpt && paletteOpt.outRaw) ? paletteOpt.outRaw : c.raw;
+    const useForm = (paletteOpt && paletteOpt.outPlte) ? { ...c.form, plte: paletteOpt.outPlte } : c.form;
+    const zlibStream = wrapZlib(useRaw, defBytes);
+    const pngOpt = encodePng(width, height, useForm, zlibStream);
     if (pngOpt.length < bestPng.length) bestPng = pngOpt;
   }
   return bestPng;

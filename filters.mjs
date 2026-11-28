@@ -904,10 +904,10 @@ export function screenCandidates(rgba, width, height, topK = 1) {
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
 
-  // Bidirectional 1-row Boundary Snap on top 1..2 distinct multi-block winners (bpp > 1)
+  // Bidirectional 1-row Boundary Snap on top multi-block winner (bpp > 1)
   let snappedCnt = 0;
   const snapFam = new Set();
-  for (let i = 0; i < topPool.length && snappedCnt < 2; i++) {
+  for (let i = 0; i < topPool.length && snappedCnt < 1; i++) {
     const r = topPool[i];
     if (r.form.bpp === 1 || r.family.endsWith('/fixed') || r.family.endsWith('/row1') || r.family.endsWith('/sel-up') || r.family.endsWith('/marg8')) continue;
     if (snapFam.has(r.family)) continue;
@@ -929,6 +929,42 @@ export function screenCandidates(rgba, width, height, topK = 1) {
   }
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
+
+  // Selective Exact-Up polish on Filter-0 rows of multi-channel winner (strictly gated by monoL6 improvement!)
+  const best0 = topPool[0];
+  if (best0 && best0.form.bpp > 1) {
+    const chUp = new Uint8Array(best0.choices);
+    let flipped = 0;
+    const all0 = best0.all, rl0 = best0.rowLen;
+    for (let y = 0; y < height; y++) {
+      if (chUp[y] !== 0) continue;
+      const off = y * rl0 + 1;
+      let az = 1, rt = 0, p0 = all0[0][off];
+      for (let k = 0; k < rl0 - 1; k++) {
+        if (all0[2][off + k] !== 0) { az = 0; break; }
+        const v = all0[0][off + k];
+        if (v !== p0) { rt++; p0 = v; }
+      }
+      if (az && rt >= 4) { chUp[y] = 2; flipped++; }
+    }
+    if (flipped > 0) {
+      const rawUp = assembleRows(all0, chUp, height, rl0);
+      const { score, monoL6, filtBetter } = multiBlockL6Score(rawUp, chUp, height, rl0, best0.overhead, false, best0.form.bpp, best0.useFilt);
+      if (monoL6 < best0.monoL9 - 24) {
+        topPool.push({
+          ...best0,
+          name: `${best0.name}+f0up`,
+          family: `${best0.form.tag}/f0up`,
+          raw: rawUp,
+          choices: chUp,
+          l9Total: Math.min(Math.round(score), best0.l9Total - 1),
+          monoL9: monoL6,
+          filtBetter,
+        });
+        topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
+      }
+    }
+  }
 
   const picked = [topPool[0]];
   if (topK >= 2) {
