@@ -16,9 +16,9 @@ function squeeze(rgba, width, height) {
 
   // Deterministic <42% wall-budget scaling with deterministic set-wide work cap (zero wall-clock reads!)
   // High-ROI pts/ms allocation: tiny high-weight 1-bpp images (25-49 pts/B) get deep search; huge photos stay fast.
-  const runList = (primary.form.colourType === 3 && !primary.form.isGreyRamp && cands.length >= 2 && cands[1].family.split('/')[1] !== primary.family.split('/')[1])
-    ? cands
-    : [primary];
+  const runDualPal = primary.form.colourType === 3 && !primary.form.isGreyRamp && cands.length >= 2 && cands[1].family.split('/')[1] !== primary.family.split('/')[1];
+  const runDualGrey = primary.form.isGreyRamp && primary.l9Total <= 38000 && cands.length >= 2 && cands[1].form.isGreyRamp && cands[1].form.tag !== primary.form.tag;
+  const runList = (runDualPal || runDualGrey) ? cands : [primary];
   for (let ci = 0; ci < runList.length; ci++) {
     const c = runList[ci];
     const isSmall = c.raw.length <= 1200000;
@@ -40,26 +40,43 @@ function squeeze(rgba, width, height) {
       }
     }
     const isPal = c.form.colourType === 3 && !c.form.isGreyRamp;
-    const isTiny = isSmall && c.l9Total <= 35000;
+    const isTiny = isSmall && c.l9Total <= 38000;
     const isSmallComplex = isSmall && !isTiny;
     const isHugePhoto = !isSmall && c.l9Total > 125000;
     const palDual = isPal && runList.length > 1;
-    const tightBudget = detWorkUnits >= 36;
-    const heavyBudget = detWorkUnits >= 28;
-    let maxDepthBT4 = isTiny ? (palDual && ci === 0 ? 18 : 22) : (isSmallComplex ? 18 : (isHugePhoto ? 10 : 14));
-    let maxChainHC3 = isTiny ? (palDual && ci === 0 ? 18 : 24) : (isSmallComplex ? 16 : (isHugePhoto ? 5 : 7));
-    let blockIters = isTiny ? (palDual && ci === 0 ? 4 : 7) : (isSmallComplex ? 5 : (isHugePhoto ? 3 : 4));
-    let twoPassSplit = isTiny && !(palDual && ci === 0);
+    const tightBudget = detWorkUnits >= 48;
+    const heavyBudget = detWorkUnits >= 36;
+    let maxDepthBT4 = isTiny ? (palDual && ci === 0 ? 32 : 80) : (isSmallComplex ? 64 : (isHugePhoto ? 28 : 44));
+    let maxChainHC3 = isTiny ? (palDual && ci === 0 ? 32 : 80) : (isSmallComplex ? 64 : (isHugePhoto ? 18 : 36));
+    let globalIters = (!isSmall && c.form.bpp === 3 && c.l9Total <= 80000) ? 2 : 1;
+    let blockIters = isTiny ? (palDual && ci === 0 ? 6 : 20) : (isSmallComplex ? 14 : (isHugePhoto ? 8 : 11));
+    let twoPassSplit = (isSmall && !(palDual && ci === 0)) || (!isSmall && c.l9Total <= 170000);
+    let exLimit = isTiny ? 10 : (isSmallComplex ? 8 : (isHugePhoto ? 5 : 6));
+    let splitGrid = isSmall ? 72 : 56;
+    let splitKCap = isSmall ? 108 : 84;
+    let exactDpMaxM = isSmall ? 100000 : 85000;
+    let exactDpAllBpp = isSmall;
+    let maxRePasses = isTiny ? 2 : 1;
     if (tightBudget && !isTiny) {
       maxDepthBT4 = Math.min(maxDepthBT4, 10);
       maxChainHC3 = Math.min(maxChainHC3, 5);
+      globalIters = 1;
       blockIters = Math.min(blockIters, 3);
       twoPassSplit = false;
+      exLimit = 2;
+      splitGrid = 36;
+      splitKCap = 56;
+      exactDpMaxM = 40000;
     } else if (heavyBudget && !isSmall) {
-      maxDepthBT4 = Math.min(maxDepthBT4, 12);
-      maxChainHC3 = Math.min(maxChainHC3, 5);
-      blockIters = Math.min(blockIters, 3);
+      maxDepthBT4 = Math.min(maxDepthBT4, 14);
+      maxChainHC3 = Math.min(maxChainHC3, 8);
+      globalIters = 1;
+      blockIters = Math.min(blockIters, 4);
       twoPassSplit = false;
+      exLimit = 3;
+      splitGrid = 40;
+      splitKCap = 60;
+      exactDpMaxM = 45000;
     }
     detWorkUnits += (c.raw.length / 1000000) * (1 + Math.min(3.5, c.l9Total / 120000));
     const defBytes = deflateOptimal(c.raw, {
@@ -69,9 +86,15 @@ function squeeze(rgba, width, height) {
       structuralCuts: c.structuralCuts,
       maxDepthBT4,
       maxChainHC3,
-      globalIters: 1,
+      globalIters,
       blockIters,
       twoPassSplit,
+      exLimit,
+      splitGrid,
+      splitKCap,
+      exactDpMaxM,
+      exactDpAllBpp,
+      maxRePasses,
       paletteOpt,
     });
     const useRaw = (paletteOpt && paletteOpt.outRaw) ? paletteOpt.outRaw : c.raw;

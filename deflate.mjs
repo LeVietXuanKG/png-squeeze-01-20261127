@@ -751,7 +751,7 @@ function loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3, exLimit
   addD(1);
   if (bpp > 1) {
     addD(bpp); addD(bpp * 2);
-    const maxR = Math.min(4, Math.floor(32768 / rowLen));
+    const maxR = Math.min(8, Math.floor(32768 / rowLen));
     for (let r = 1; r <= maxR; r++) addD(rowLen * r);
     addD(rowLen - bpp); addD(rowLen + bpp);
   } else {
@@ -999,7 +999,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
   };
 }
 
-function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCuts = null, bpp = 1, allowExactDp = true) {
+function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCuts = null, bpp = 1, allowExactDp = true, splitGrid = 64, splitKCap = 96, exactDpMaxM = 80000, exactDpAllBpp = false) {
   const m = tokens.tokLen.length;
   const n = data.length;
   if (m < 240) return [0, n];
@@ -1024,9 +1024,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
   }
   if (extraByteCuts) for (const bc of extraByteCuts) addByteCut(bc, false);
 
-  // Uniform grid (up to 36 candidates — fast O(K^2), recursive split + slide still refines to exact token!)
-  const singlePassLarge = !allowExactDp && bpp > 1;
-  const targetSegs = Math.min(singlePassLarge ? 36 : 32, Math.max(18, Math.floor(m / 450)));
+  const targetSegs = Math.min(splitGrid, Math.max(20, Math.floor(m / 300)));
   const step = Math.floor(m / targetSegs);
   for (let k = 1; k < targetSegs; k++) {
     let idx = k * step;
@@ -1037,7 +1035,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
   // Multi-scale BOTH lit/len AND dist L1 divergence!
   const hL = new Uint32Array(286), hR = new Uint32Array(286);
   const dL = new Uint32Array(30), dR = new Uint32Array(30);
-  for (const frac of [18]) {
+  for (const frac of [12, 28]) {
     const win = Math.max(120, Math.floor(m / frac));
     if (m <= win * 2.5) continue;
     const strideS = Math.max(48, Math.floor(win / 3));
@@ -1072,7 +1070,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
 
   // Merge candidates: preserve pinned filter transitions (down to 32 tokens!), thin unpinned cleanly!
   const rawCands = [...candSet].sort((a, b) => a - b);
-  const minGap = Math.max(singlePassLarge ? 92 : 96, Math.floor(m / (singlePassLarge ? 56 : 52)));
+  const minGap = Math.max(64, Math.floor(m / splitKCap));
   const cands = [0];
   for (let i = 1; i < rawCands.length - 1; i++) {
     const c = rawCands[i];
@@ -1111,7 +1109,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
   const tmpLit = new Uint32Array(286);
   const tmpDist = new Uint32Array(30);
 
-  const useExactDp = allowExactDp && bpp > 1 && m <= 42000;
+  const useExactDp = allowExactDp && (exactDpAllBpp || bpp > 1) && m <= exactDpMaxM;
   const fastRow = useExactDp ? new Float64Array(K) : null;
   for (let j = 1; j <= K; j++) {
     const lfJ = prefLit[j], dfJ = prefDist[j], exJ = prefExtra[j], cJ = cands[j];
@@ -1220,8 +1218,8 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
     let bestBits = fastDynamicBlockBits(lfL, dfL, exL) + fastDynamicBlockBits(lfR, dfR, exR);
     let usingExact = false;
 
-    const slideSteps = m > 60000 ? [1024, 256, 64, 16, 4] : (m > 45000 ? [256, 64, 16, 4] : [256, 64, 16, 4, 1]);
-    const exactThr = m > 60000 ? 0 : 4;
+    const slideSteps = m > 120000 ? [1024, 256, 64, 16, 4] : [256, 64, 16, 4, 1];
+    const exactThr = m > 120000 ? 0 : 4;
     for (const stepSz of slideSteps) {
       const evalFn = stepSz <= exactThr ? exactSlideBits : fastDynamicBlockBits;
       if (stepSz <= exactThr && !usingExact) {
@@ -1458,7 +1456,8 @@ function blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall) {
     }
   }
   if (onlyFix4 && eB - sB >= 60000) return [0];
-  if (onlyFix0) return [1];
+  if (onlyFix0) return isSmall ? [1, 2] : [1];
+  if (isSmall) return [0, 1, 3];
   if (eB - sB >= 200000) return f4Cnt * 2 >= rCnt ? [0, 3] : [1, 3];
   return [1];
 }
@@ -1474,10 +1473,15 @@ export function deflateOptimal(data, {
   blockIters = 5,
   twoPassSplit = true,
   paletteOpt = null,
+  exLimit = 6,
+  splitGrid = 64,
+  splitKCap = 96,
+  exactDpMaxM = 80000,
+  exactDpAllBpp = false,
+  maxRePasses = 1,
 } = {}) {
   const isSmall = data.length <= 1200000;
   const pureSmooth = bpp === 4;
-  const exLimit = 2;
   const { core } = loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3, exLimit);
   // Always use Basin 1 for Pass-1 global tokenization (preserves crisp structural splits on mixed photo+UI scenes!)
   const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, [1], null, pureSmooth);
@@ -1523,7 +1527,7 @@ export function deflateOptimal(data, {
       return merged;
     };
 
-    const splits1 = findOptimalBlockSplits(data, single.tokens, rowLen, filterChoices, structuralCuts, bpp, false);
+    const splits1 = findOptimalBlockSplits(data, single.tokens, rowLen, filterChoices, structuralCuts, bpp, isSmall, splitGrid, splitKCap, exactDpMaxM, exactDpAllBpp);
     if (splits1.length > 2) {
       const m1 = evalCachedPass(splits1, null, 0);
       if (m1.totalBits < bestTotalBits) {
@@ -1533,13 +1537,12 @@ export function deflateOptimal(data, {
 
       if (twoPassSplit && m1.blocks.length >= 2) {
         let curBestM = m1;
-        const maxRePasses = 1;
         for (let rp = 1; rp <= maxRePasses; rp++) {
           const combinedToks = concatBlockTokens(curBestM.blocks);
           if (!combinedToks) break;
           const prevCuts = curBestM.blocks.slice(1).map((b) => b.start);
           const unionExtra = structuralCuts ? [...structuralCuts, ...prevCuts] : prevCuts;
-          const nextSplits = findOptimalBlockSplits(data, combinedToks, rowLen, filterChoices, unionExtra, bpp, true);
+          const nextSplits = findOptimalBlockSplits(data, combinedToks, rowLen, filterChoices, unionExtra, bpp, true, splitGrid, splitKCap, exactDpMaxM, exactDpAllBpp);
           const prevKeys = new Set(curBestM.blocks.map((b) => `${b.start}:${b.end}`));
           let changed = nextSplits.length - 1 !== curBestM.blocks.length;
           if (!changed) {

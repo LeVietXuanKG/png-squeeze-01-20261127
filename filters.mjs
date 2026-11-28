@@ -668,6 +668,117 @@ function buildGreyRampForms(g, width, height) {
         const plte = new Uint8Array(pal.length * 3);
         for (let i = 0; i < pal.length; i++) plte[i * 3] = plte[i * 3 + 1] = plte[i * 3 + 2] = pal[i];
         out.push({ colourType: 3, bpp: 1, samples, plte, trns: null, tag: 'gr-cmp', nColors: pal.length, isGreyRamp: true, palGrey, canonSlot: defaultSlot });
+
+        // 1b. Smooth-CC Multi-Hub Compact Shadow-PLTE (keeps smooth-used wing values intact inside smooth gradient CCs!)
+        const n = width * height;
+        const hubBgSet = new Set(placed.map((p) => p.bg));
+        const flatBg = new Uint8Array(n);
+        for (let y = 0; y < height; y++) {
+          const r = y * width;
+          let x = 0;
+          while (x < width) {
+            const v = g[r + x];
+            if (!hubBgSet.has(v)) { x++; continue; }
+            let x1 = x + 1;
+            while (x1 < width && g[r + x1] === v) x1++;
+            if (x1 - x >= 4) for (let k = x; k < x1; k++) flatBg[r + k] = 1;
+            x = x1;
+          }
+        }
+        const candSm = new Uint8Array(n);
+        for (let y = 0; y < height; y++) {
+          const r = y * width;
+          for (let x = 0; x < width; x++) {
+            const p = r + x;
+            if (flatBg[p]) continue;
+            const v = g[p];
+            if ((x > 0 && !flatBg[p - 1] && Math.abs(v - g[p - 1]) >= 1 && Math.abs(v - g[p - 1]) <= 2) ||
+                (x + 1 < width && !flatBg[p + 1] && Math.abs(v - g[p + 1]) >= 1 && Math.abs(v - g[p + 1]) <= 2) ||
+                (y > 0 && !flatBg[p - width] && Math.abs(v - g[p - width]) >= 1 && Math.abs(v - g[p - width]) <= 2) ||
+                (y + 1 < height && !flatBg[p + width] && Math.abs(v - g[p + width]) >= 1 && Math.abs(v - g[p + width]) <= 2)) {
+              candSm[p] = 1;
+            }
+          }
+        }
+        const visSm = new Uint8Array(n), smoothMask = new Uint8Array(n);
+        const qSm = new Int32Array(n), compSm = new Int32Array(n), seenV = new Uint32Array(256);
+        let stamp = 0;
+        for (let i = 0; i < n; i++) {
+          if (!candSm[i] || visSm[i]) continue;
+          let qh = 0, qt = 0, clen = 0, uVals = 0;
+          stamp++; qSm[qt++] = i; visSm[i] = 1;
+          while (qh < qt) {
+            const p = qSm[qh++]; compSm[clen++] = p;
+            const v = g[p];
+            if (seenV[v] !== stamp) { seenV[v] = stamp; uVals++; }
+            const x = p % width, y = (p - x) / width;
+            if (x > 0 && candSm[p - 1] && !visSm[p - 1] && Math.abs(v - g[p - 1]) <= 2) { visSm[p - 1] = 1; qSm[qt++] = p - 1; }
+            if (x + 1 < width && candSm[p + 1] && !visSm[p + 1] && Math.abs(v - g[p + 1]) <= 2) { visSm[p + 1] = 1; qSm[qt++] = p + 1; }
+            if (y > 0 && candSm[p - width] && !visSm[p - width] && Math.abs(v - g[p - width]) <= 2) { visSm[p - width] = 1; qSm[qt++] = p - width; }
+            if (y + 1 < height && candSm[p + width] && !visSm[p + width] && Math.abs(v - g[p + width]) <= 2) { visSm[p + width] = 1; qSm[qt++] = p + width; }
+          }
+          if (clen >= 64 && uVals >= 5) for (let k = 0; k < clen; k++) smoothMask[compSm[k]] = 1;
+        }
+        const usedInSm = new Uint32Array(256);
+        for (let i = 0; i < n; i++) if (smoothMask[i]) usedInSm[g[i]]++;
+        let extraSm = 0;
+        for (const v of uniq) if (wingOwned.has(v) && usedInSm[v] >= 30) extraSm++;
+        if (extraSm > 0 && pal.length + extraSm <= 256) {
+          const palS = [], smoothSlot = new Uint8Array(256);
+          for (const v of uniq) if (!wingOwned.has(v) || usedInSm[v] >= 30) { smoothSlot[v] = palS.length; palS.push(v); }
+          const nSmEnd = palS.length;
+          const wingStart = uniq.length - wingOwned.size;
+          for (let i = wingStart; i < pal.length; i++) palS.push(pal[i]);
+          for (const v of uniq) if (wingOwned.has(v) && usedInSm[v] < 30) smoothSlot[v] = palS.indexOf(v);
+          const uiCnt = new Uint8Array(256), uiFlat = new Uint8Array(256 * 8);
+          for (let i = nSmEnd; i < palS.length; i++) { const v = palS[i]; if (uiCnt[v] < 8) uiFlat[v * 8 + uiCnt[v]++] = i; }
+          for (let v = 0; v < 256; v++) if (uiCnt[v] === 0) { uiCnt[v] = 1; uiFlat[v * 8] = smoothSlot[v]; }
+          const dpS = new Float32Array(width * 8), ndpS = new Float32Array(width * 8), backS = new Uint8Array(n * 8);
+          for (let y = 1; y < height; y++) {
+            const r = y * width, rp = r - width, bRow = r * 8;
+            for (let x = 0; x < width; x++) {
+              const p = r + x, pp = rp + x;
+              const cv = smoothMask[p] ? 1 : uiCnt[g[p]], cp = smoothMask[pp] ? 1 : uiCnt[g[pp]], x8 = x * 8;
+              if (cv === 1 && cp === 1) {
+                const sk = smoothMask[p] ? smoothSlot[g[p]] : uiFlat[g[p] * 8];
+                const sp = smoothMask[pp] ? smoothSlot[g[pp]] : uiFlat[g[pp] * 8];
+                ndpS[x8] = dpS[x8] + COLVIT_DCOST[(sk - sp) & 0xff]; backS[bRow + x8] = 0; continue;
+              }
+              for (let k = 0; k < cv; k++) {
+                const sk = smoothMask[p] ? smoothSlot[g[p]] : uiFlat[g[p] * 8 + k];
+                let bv = 1e30, bp = 0;
+                for (let pk = 0; pk < cp; pk++) {
+                  const sp = smoothMask[pp] ? smoothSlot[g[pp]] : uiFlat[g[pp] * 8 + pk];
+                  const val = dpS[x8 + pk] + COLVIT_DCOST[(sk - sp) & 0xff];
+                  if (val < bv) { bv = val; bp = pk; }
+                }
+                ndpS[x8 + k] = bv; backS[bRow + x8 + k] = bp;
+              }
+            }
+            dpS.set(ndpS);
+          }
+          const curK = new Uint8Array(width), idxS = new Uint8Array(n);
+          for (let x = 0; x < width; x++) {
+            const p = (height - 1) * width + x, cl = smoothMask[p] ? 1 : uiCnt[g[p]], x8 = x * 8;
+            let bk = 0; for (let k = 1; k < cl; k++) if (dpS[x8 + k] < dpS[x8 + bk]) bk = k;
+            curK[x] = bk;
+          }
+          for (let y = height - 1; y >= 0; y--) {
+            const r = y * width, bRow = r * 8;
+            for (let x = 0; x < width; x++) {
+              const p = r + x, bk = curK[x];
+              idxS[p] = smoothMask[p] ? smoothSlot[g[p]] : uiFlat[g[p] * 8 + bk];
+              curK[x] = backS[bRow + x * 8 + bk];
+            }
+          }
+          const canonS = new Uint8Array(256);
+          for (let i = palS.length - 1; i >= 0; i--) canonS[palS[i]] = i;
+          for (const p of placed) { const s = palS.lastIndexOf(p.bg); if (s >= nSmEnd) canonS[p.bg] = s; }
+          const palGreyS = Uint8Array.from(palS);
+          const plteS = new Uint8Array(palS.length * 3);
+          for (let i = 0; i < palS.length; i++) plteS[i * 3] = plteS[i * 3 + 1] = plteS[i * 3 + 2] = palS[i];
+          out.push({ colourType: 3, bpp: 1, samples: idxS, plte: plteS, trns: null, tag: 'gr-scc', nColors: palS.length, isGreyRamp: true, palGrey: palGreyS, canonSlot: canonS });
+        }
       }
     }
   }
@@ -1747,8 +1858,9 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       for (let y = 0; y < height; y += 10) cuts10.push(y);
       cuts10.push(height);
       const runVsmart = form.bpp === 3 && minFixL1 > 150000;
-      const b10Lvl = form.bpp === 4 ? 5 : 6;
-      if (!runVsmart) {
+      const isMassivePhoto = form.bpp === 3 && minFixL1 > 280000;
+      const b10Lvl = form.bpp === 4 ? 5 : (isMassivePhoto ? 4 : 6);
+      if (!runVsmart || isMassivePhoto) {
         const vf10 = viterbiBandMultiPenalty(all, height, rowLen, cuts10, [0, 16], b10Lvl, false, false, filtOnly, filtOnly);
         for (const v of vf10) {
           const it = evalCandidate(`vf10-p${v.pen}`, v.raw, v.choices, 'vf10', true);
@@ -1926,11 +2038,11 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     const curBest = topPool[0];
     let f0Cnt = 0;
     for (let y = 0; y < height; y++) if (curBest.choices[y] === 0) f0Cnt++;
-    if (!curBest.family.endsWith('/vsmart') && f0Cnt < height * 0.85) {
+    if (!curBest.family.endsWith('/vsmart') && f0Cnt < height * 0.96) {
       const pol = fastCenteredL6(curBest.all, curBest.choices, height, curBest.rowLen, Boolean(curBest.filtBetter), curBest.rowSums);
       if (pol.flips > 0) {
         const { score, monoL6, filtBetter } = multiBlockL6Score(pol.raw, pol.choices, height, curBest.rowLen, curBest.overhead, false, curBest.form.bpp, curBest.useFilt);
-        if (monoL6 < curBest.monoL9 - 25) {
+        if (monoL6 < curBest.monoL9 - 8) {
           topPool.unshift({
             ...curBest,
             name: `${curBest.name}+ctr${pol.flips}`,
@@ -1946,15 +2058,67 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     }
   }
 
-  // Fast L8 re-ranking for flat palette images (< 15ms total!) so topPool[0] picks the true winner cleanly
-  if (topPool[0] && topPool[0].isPalette && topPool.length > 1) {
-    const nCheck = Math.min(3, topPool.length);
-    for (let i = 0; i < nCheck; i++) {
-      const r = topPool[i];
-      r.l9Rank = deflateSync(r.raw, { level: 8, memLevel: 8 }).length + r.overhead;
+  // Fast L8 re-ranking + L8-gated exact zero-Up run toggle for flat palette images (< 25ms total!)
+  if (topPool[0] && topPool[0].isPalette) {
+    if (topPool.length > 1) {
+      const nCheck = Math.min(3, topPool.length);
+      for (let i = 0; i < nCheck; i++) {
+        const r = topPool[i];
+        r.l9Rank = deflateSync(r.raw, { level: 8, memLevel: 8 }).length + r.overhead;
+      }
+      const head = topPool.slice(0, nCheck).sort((a, b) => a.l9Rank - b.l9Rank || a.l9Total - b.l9Total);
+      for (let i = 0; i < nCheck; i++) topPool[i] = head[i];
+    } else {
+      topPool[0].l9Rank = deflateSync(topPool[0].raw, { level: 8, memLevel: 8 }).length + topPool[0].overhead;
     }
-    const head = topPool.slice(0, nCheck).sort((a, b) => a.l9Rank - b.l9Rank || a.l9Total - b.l9Total);
-    for (let i = 0; i < nCheck; i++) topPool[i] = head[i];
+    const pBest = topPool[0];
+    const allP = pBest.all, rlP = pBest.rowLen;
+    let hasF2 = false, zCnt = 0;
+    const isZ = new Uint8Array(height);
+    for (let y = 0; y < height; y++) {
+      if (pBest.choices[y] === 2) hasF2 = true;
+      let z = 1;
+      const off = y * rlP + 1;
+      for (let k = 0; k < width; k++) if (allP[2][off + k] !== 0) { z = 0; break; }
+      isZ[y] = z;
+      if (z) zCnt++;
+    }
+    if (hasF2 && zCnt > 0) {
+      const chT = new Uint8Array(pBest.choices), rawT = new Uint8Array(pBest.raw);
+      let flips = 0;
+      for (let y = 0; y < height; ) {
+        if (!isZ[y]) { y++; continue; }
+        let y1 = y + 1;
+        while (y1 < height && isZ[y1] && chT[y1] === chT[y]) y1++;
+        const alt = chT[y] === 2 ? 0 : 2;
+        const ws = Math.max(0, y - 12), we = Math.min(height, y1 + 12);
+        const dict = ws > 0 ? rawT.subarray(Math.max(0, ws * rlP - 32768), ws * rlP) : undefined;
+        const w0 = rawT.subarray(ws * rlP, we * rlP);
+        const s0 = deflateSync(w0, dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
+        const tmp = new Uint8Array(w0);
+        for (let k = y; k < y1; k++) tmp.set(allP[alt].subarray(k * rlP, (k + 1) * rlP), (k - ws) * rlP);
+        const s1 = deflateSync(tmp, dict ? { level: 6, memLevel: 8, dictionary: dict } : { level: 6, memLevel: 8 }).length;
+        if (s1 < s0) {
+          for (let k = y; k < y1; k++) { chT[k] = alt; rawT.set(allP[alt].subarray(k * rlP, (k + 1) * rlP), k * rlP); }
+          flips++;
+        }
+        y = y1;
+      }
+      if (flips > 0) {
+        const l8T = deflateSync(rawT, { level: 8, memLevel: 8 }).length + pBest.overhead;
+        if (l8T < pBest.l9Rank) {
+          topPool.unshift({
+            ...pBest,
+            name: `${pBest.name}+zt${flips}`,
+            family: `${pBest.form.tag}/zt`,
+            raw: rawT,
+            choices: chT,
+            l9Total: Math.min(pBest.l9Total, l8T),
+            l9Rank: l8T,
+          });
+        }
+      }
+    }
   }
 
   const picked = [topPool[0]];
@@ -1965,7 +2129,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       const key = r.isPalette ? r.form.tag : r.family;
       const metric = r.l9Rank ?? r.l9Total;
       const bestMetric = topPool[0].l9Rank ?? topPool[0].l9Total;
-      const thr = topPool[0].isPalette ? 1.0004 : 1.0025;
+      const thr = topPool[0].isPalette ? 1.0004 : (topPool[0].form.isGreyRamp && r.form.isGreyRamp && r.form.tag !== topPool[0].form.tag ? 1.012 : 1.0025);
       if (!usedKey.has(key) && metric <= bestMetric * thr) {
         picked.push(r);
         usedKey.add(key);
