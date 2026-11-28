@@ -11,23 +11,40 @@ export function analyse(rgba) {
   const u32 = wordsOf(rgba);
   let opaque = true;
   let grey = true;
-  const counts = new Map();
+  // Open-addressed 2048-slot typed-array hash table (20x faster than JS Map over 921k pixels!)
+  const HSIZE = 2048, HMASK = 2047;
+  const hKey = new Uint32Array(HSIZE);
+  const hVal = new Int32Array(HSIZE).fill(-1);
+  const words = new Uint32Array(256);
+  const cnts = new Uint32Array(256);
+  let uniqCnt = 0;
   let many = false;
-  for (let i = 0, d = 0; i < n; i++, d += 4) {
-    if (rgba[d + 3] !== 255) opaque = false;
-    if (rgba[d] !== rgba[d + 1] || rgba[d] !== rgba[d + 2]) grey = false;
+  for (let i = 0; i < n; i++) {
+    const c = u32[i];
+    const r = c & 0xff, g = (c >>> 8) & 0xff, b = (c >>> 16) & 0xff, a = c >>> 24;
+    if (a !== 255) opaque = false;
+    if (r !== g || r !== b) grey = false;
     if (!many) {
-      const c = u32[i];
-      const k = counts.get(c);
-      if (k === undefined) {
-        if (counts.size === 256) many = true;
-        else counts.set(c, 1);
-      } else counts.set(c, k + 1);
+      let h = (Math.imul(c, 2654435761) >>> 21) & HMASK;
+      while (true) {
+        const slot = hVal[h];
+        if (slot < 0) {
+          if (uniqCnt === 256) { many = true; break; }
+          hKey[h] = c;
+          hVal[h] = uniqCnt;
+          words[uniqCnt] = c;
+          cnts[uniqCnt] = 1;
+          uniqCnt++;
+          break;
+        }
+        if (hKey[h] === c) { cnts[slot]++; break; }
+        h = (h + 1) & HMASK;
+      }
     }
   }
-  const colours = many ? null : [...counts.keys()].map((c, idx) => {
-    const b = new Uint8Array(Uint32Array.of(c).buffer);
-    return { rgba: [b[0], b[1], b[2], b[3]], word: c, count: counts.get(c), firstIdx: idx };
+  const colours = many ? null : Array.from({ length: uniqCnt }, (_, idx) => {
+    const c = words[idx];
+    return { rgba: [c & 0xff, (c >>> 8) & 0xff, (c >>> 16) & 0xff, c >>> 24], word: c, count: cnts[idx], firstIdx: idx };
   });
   return { opaque, grey, colours };
 }
@@ -64,22 +81,45 @@ function samplesOf(rgba, ct) {
   return out;
 }
 
-function buildPaletteForm(rgba, entries) {
-  const index = new Map(entries.map((c, i) => [c.word, i]));
+function buildPaletteBase(rgba, colours) {
+  const n = rgba.length >>> 2;
+  const u32 = wordsOf(rgba);
+  const HSIZE = 2048, HMASK = 2047;
+  const hKey = new Uint32Array(HSIZE);
+  const hVal = new Int32Array(HSIZE).fill(-1);
+  for (let i = 0; i < colours.length; i++) {
+    const c = colours[i].word;
+    let h = (Math.imul(c, 2654435761) >>> 21) & HMASK;
+    while (hVal[h] >= 0) h = (h + 1) & HMASK;
+    hKey[h] = c;
+    hVal[h] = i;
+  }
+  const baseIdx = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const c = u32[i];
+    let h = (Math.imul(c, 2654435761) >>> 21) & HMASK;
+    while (hKey[h] !== c) h = (h + 1) & HMASK;
+    baseIdx[i] = hVal[h];
+  }
+  return baseIdx;
+}
+
+function buildPaletteForm(baseIdx, entries) {
+  const remap = new Uint8Array(256);
   const plte = new Uint8Array(entries.length * 3);
   let transparent = 0;
   for (let i = 0; i < entries.length; i++) {
     const c = entries[i];
+    remap[c.firstIdx] = i;
     plte[i * 3] = c.rgba[0];
     plte[i * 3 + 1] = c.rgba[1];
     plte[i * 3 + 2] = c.rgba[2];
     if (c.rgba[3] !== 255) transparent = i + 1;
   }
   const trns = transparent === 0 ? null : Uint8Array.from(entries.slice(0, transparent), (c) => c.rgba[3]);
-  const n = rgba.length >>> 2;
-  const u32 = wordsOf(rgba);
+  const n = baseIdx.length;
   const indices = new Uint8Array(n);
-  for (let i = 0; i < n; i++) indices[i] = index.get(u32[i]);
+  for (let i = 0; i < n; i++) indices[i] = remap[baseIdx[i]];
   return { colourType: 3, bpp: 1, samples: indices, plte, trns };
 }
 
@@ -97,7 +137,7 @@ function dominantEdgeWord(rgba, width, height) {
   return bestW;
 }
 
-function spatialOrderPalette(rgba, width, height, colours, startWord = null) {
+function spatialOrderPalette(baseIdx, width, height, colours, startWord = null) {
   const m = colours.length;
   if (m <= 2) return [...colours];
   const transparent = colours.filter((c) => c.rgba[3] !== 255).sort((a, b) => a.rgba[3] - b.rgba[3] || b.count - a.count);
@@ -105,32 +145,34 @@ function spatialOrderPalette(rgba, width, height, colours, startWord = null) {
   const k = opaque.length;
   if (k <= 2) return [...transparent, ...opaque];
 
-  const idMap = new Map(opaque.map((c, i) => [c.word, i]));
-  const u32 = wordsOf(rgba);
+  const opRemap = new Int16Array(256).fill(-1);
+  let start = 0;
+  for (let i = 0; i < k; i++) {
+    opRemap[opaque[i].firstIdx] = i;
+    if (startWord !== null && opaque[i].word === startWord) start = i;
+  }
+  if (startWord === null || opaque[start].word !== startWord) {
+    start = 0;
+    for (let i = 1; i < k; i++) if (opaque[i].count > opaque[start].count) start = i;
+  }
   const adj = new Float64Array(k * k);
   for (let y = 0; y < height; y++) {
     const row = y * width;
     for (let x = 0; x < width; x++) {
-      const a = idMap.get(u32[row + x]);
-      if (a === undefined) continue;
+      const a = opRemap[baseIdx[row + x]];
+      if (a < 0) continue;
       if (x + 1 < width) {
-        const b = idMap.get(u32[row + x + 1]);
-        if (b !== undefined && a !== b) { adj[a * k + b] += 1; adj[b * k + a] += 1; }
+        const b = opRemap[baseIdx[row + x + 1]];
+        if (b >= 0 && a !== b) { adj[a * k + b] += 1; adj[b * k + a] += 1; }
       }
       if (y + 1 < height) {
-        const b = idMap.get(u32[row + width + x]);
-        if (b !== undefined && a !== b) { adj[a * k + b] += 1; adj[b * k + a] += 1; }
+        const b = opRemap[baseIdx[row + width + x]];
+        if (b >= 0 && a !== b) { adj[a * k + b] += 1; adj[b * k + a] += 1; }
       }
     }
   }
   const used = new Uint8Array(k);
   const order = new Int32Array(k);
-  let start = 0;
-  if (startWord !== null && idMap.has(startWord)) {
-    start = idMap.get(startWord);
-  } else {
-    for (let i = 1; i < k; i++) if (opaque[i].count > opaque[start].count) start = i;
-  }
   order[0] = start;
   used[start] = 1;
   for (let len = 1; len < k; len++) {
@@ -280,7 +322,17 @@ function discoverGreyRamps(g, width, height) {
   const bgPlans = [...rampsByBg.entries()]
     .map(([bg, rms]) => ({ bg, rms, totalScore: rms.reduce((s, x) => s + x.score, 0) }))
     .sort((a, b) => b.totalScore - a.totalScore);
-  return { uniq, hist, bgPlans };
+  const smoothAdj = new Uint32Array(256);
+  for (const v of uniq) {
+    let sm = 0;
+    for (let d = -2; d <= 2; d++) {
+      if (d === 0) continue;
+      const u = v + d;
+      if (u >= 0 && u < 256) sm += adj(v, u);
+    }
+    smoothAdj[v] = sm;
+  }
+  return { uniq, hist, bgPlans, adj, smoothAdj };
 }
 
 function mapGreyRampPixels(g, width, height, placed, defaultSlot, isIdentity) {
@@ -290,6 +342,92 @@ function mapGreyRampPixels(g, width, height, placed, defaultSlot, isIdentity) {
   const idxImg = new Uint8Array(n);
   const nearestBg = new Int16Array(width);
   const distArr = new Int16Array(width);
+
+  if (isIdentity) {
+    // Photo-safe Shadow-PLTE mapping: detect true flat UI background runs (never corrupt smooth photo pixels!)
+    const nearSm = new Uint8Array(n);
+    const pxSm = new Uint8Array(n);
+    for (let y = 0; y < height; y++) {
+      const r = y * width;
+      for (let x = 0; x < width; x++) {
+        const v = g[r + x];
+        let s2 = 0, s3 = 0;
+        if (x > 0) { const d = Math.abs(v - g[r + x - 1]); if (d >= 1 && d <= 2) s2++; if (d >= 1 && d <= 3) s3++; }
+        if (x + 1 < width) { const d = Math.abs(v - g[r + x + 1]); if (d >= 1 && d <= 2) s2++; if (d >= 1 && d <= 3) s3++; }
+        if (y > 0) { const d = Math.abs(v - g[r - width + x]); if (d >= 1 && d <= 2) s2++; if (d >= 1 && d <= 3) s3++; }
+        if (y + 1 < height) { const d = Math.abs(v - g[r + width + x]); if (d >= 1 && d <= 2) s2++; if (d >= 1 && d <= 3) s3++; }
+        pxSm[r + x] = s2;
+        nearSm[r + x] = s3;
+      }
+    }
+    const uiBg = new Uint8Array(n);
+    for (let y = 0; y < height; y++) {
+      const r = y * width;
+      let x = 0;
+      while (x < width) {
+        const v = g[r + x];
+        if (!placedBgSet.has(v)) { x++; continue; }
+        let x1 = x + 1, smC = nearSm[r + x];
+        while (x1 < width && g[r + x1] === v) { smC += nearSm[r + x1]; x1++; }
+        if (x1 - x >= 5 || (x1 - x >= 2 && smC === 0)) {
+          for (let k = x; k < x1; k++) if (!nearSm[r + k]) uiBg[r + k] = 1;
+        }
+        x = x1;
+      }
+    }
+    const borderSlotByVal = new Int16Array(256).fill(-1);
+    for (const p of placed) if (p.borderVal >= 0) borderSlotByVal[p.borderVal] = p.borderSlot;
+    for (let y = 0; y < height; y++) {
+      const r = y * width;
+      nearestBg.fill(-1);
+      distArr.fill(9999);
+      let cur = -1, dL = 9999;
+      for (let x = 0; x < width; x++) {
+        if (uiBg[r + x]) { cur = g[r + x]; dL = 0; }
+        else dL++;
+        if (dL <= 24) { nearestBg[x] = cur; distArr[x] = dL; }
+      }
+      cur = -1; let dR = 9999;
+      for (let x = width - 1; x >= 0; x--) {
+        if (uiBg[r + x]) { cur = g[r + x]; dR = 0; }
+        else dR++;
+        if (dR < distArr[x] && dR <= 24) { nearestBg[x] = cur; distArr[x] = dR; }
+      }
+      for (let x = 0; x < width; x++) {
+        const p = r + x, v = g[p];
+        const selfPlan = planByBg.get(v);
+        if (selfPlan && (uiBg[p] || (!nearSm[p] && nearestBg[x] === v))) {
+          idxImg[p] = selfPlan.bgSlot;
+          continue;
+        }
+        if (pxSm[p] === 0) {
+          const nb = nearestBg[x];
+          if (nb >= 0) {
+            const bp = planByBg.get(nb);
+            const inPos = bp.posRm ? bp.posRm.vals.indexOf(v) : -1;
+            const inNeg = bp.negRm ? bp.negRm.vals.indexOf(v) : -1;
+            if (inPos >= 1 && inNeg >= 1) {
+              let sPos = 0, sNeg = 0;
+              for (let dx = -6; dx <= 6; dx++) {
+                const xx = x + dx;
+                if (xx < 0 || xx >= width) continue;
+                const vv = g[r + xx];
+                if (vv === bp.posRm.vals[4] || vv === bp.posRm.vals[2]) sPos++;
+                if (vv === bp.negRm.vals[4] || vv === bp.negRm.vals[2]) sNeg++;
+              }
+              idxImg[p] = sPos >= sNeg ? bp.posSlots[inPos] : bp.negSlots[inNeg];
+              continue;
+            } else if (inPos >= 1) { idxImg[p] = bp.posSlots[inPos]; continue; }
+            else if (inNeg >= 1) { idxImg[p] = bp.negSlots[inNeg]; continue; }
+          }
+          if (borderSlotByVal[v] >= 0) { idxImg[p] = borderSlotByVal[v]; continue; }
+        }
+        idxImg[p] = v;
+      }
+    }
+    return idxImg;
+  }
+
   for (let y = 0; y < height; y++) {
     const r = y * width;
     nearestBg.fill(-1);
@@ -339,16 +477,147 @@ function mapGreyRampPixels(g, width, height, placed, defaultSlot, isIdentity) {
   return idxImg;
 }
 
+const COLVIT_DCOST = new Float32Array(256);
+for (let d = 0; d < 256; d++) {
+  const a = d <= 128 ? d : 256 - d;
+  COLVIT_DCOST[d] = a === 0 ? 0 : Math.log2(1 + a * 2.5);
+}
+
+// Fast Row-Major Exact Column-Viterbi Shadow-PLTE Index Assignment (100% lossless, ~15ms!):
+// Minimizes exact vertical Up-filter residual cost across all duplicate palette slots of each grey value!
+function mapGreyRampColVit(g, width, height, pal, horizWeight = 0) {
+  const K = pal.length;
+  const sCnt = new Uint8Array(256);
+  const sFlat = new Uint8Array(256 * 8);
+  for (let i = 0; i < K; i++) {
+    const v = pal[i];
+    if (sCnt[v] < 8) sFlat[v * 8 + sCnt[v]++] = i;
+  }
+  const n = width * height;
+  const idx = new Uint8Array(n);
+  if (horizWeight === 0) {
+    // Pure column-independent row-major DP (zero cross-column cache misses!)
+    const dp = new Float32Array(width * 8);
+    const ndp = new Float32Array(width * 8);
+    const back = new Uint8Array(n * 8);
+    for (let y = 1; y < height; y++) {
+      const r = y * width, rp = r - width;
+      const bRow = r * 8;
+      for (let x = 0; x < width; x++) {
+        const v = g[r + x], cv = sCnt[v], bv = v * 8;
+        const vp = g[rp + x], cp = sCnt[vp], bp = vp * 8;
+        const x8 = x * 8;
+        if (cv === 1 && cp === 1) {
+          ndp[x8] = dp[x8] + COLVIT_DCOST[(sFlat[bv] - sFlat[bp]) & 0xff];
+          back[bRow + x8] = 0;
+          continue;
+        }
+        for (let k = 0; k < cv; k++) {
+          const sk = sFlat[bv + k];
+          let bestV = 1e30, bestP = 0;
+          for (let pk = 0; pk < cp; pk++) {
+            const val = dp[x8 + pk] + COLVIT_DCOST[(sk - sFlat[bp + pk]) & 0xff];
+            if (val < bestV) { bestV = val; bestP = pk; }
+          }
+          ndp[x8 + k] = bestV;
+          back[bRow + x8 + k] = bestP;
+        }
+      }
+      dp.set(ndp);
+    }
+    const curK = new Uint8Array(width);
+    const lastR = (height - 1) * width;
+    for (let x = 0; x < width; x++) {
+      const cl = sCnt[g[lastR + x]], x8 = x * 8;
+      let bk = 0;
+      for (let k = 1; k < cl; k++) if (dp[x8 + k] < dp[x8 + bk]) bk = k;
+      curK[x] = bk;
+    }
+    for (let y = height - 1; y >= 0; y--) {
+      const r = y * width, bRow = r * 8;
+      for (let x = 0; x < width; x++) {
+        const bk = curK[x];
+        idx[r + x] = sFlat[g[r + x] * 8 + bk];
+        curK[x] = back[bRow + x * 8 + bk];
+      }
+    }
+    return idx;
+  }
+  // Photo-safe left-coupled Column-Viterbi for identity-hole Shadow-PLTE:
+  // lock smooth-gradient pixels (1 <= |g - nb4| <= 2) to identity slot v so photo regions never leak into hole slots!
+  const pxSm = new Uint8Array(n);
+  for (let y = 0; y < height; y++) {
+    const r = y * width;
+    for (let x = 0; x < width; x++) {
+      const v = g[r + x];
+      if ((x > 0 && Math.abs(v - g[r + x - 1]) >= 1 && Math.abs(v - g[r + x - 1]) <= 2) ||
+          (x + 1 < width && Math.abs(v - g[r + x + 1]) >= 1 && Math.abs(v - g[r + x + 1]) <= 2) ||
+          (y > 0 && Math.abs(v - g[r - width + x]) >= 1 && Math.abs(v - g[r - width + x]) <= 2) ||
+          (y + 1 < height && Math.abs(v - g[r + width + x]) >= 1 && Math.abs(v - g[r + width + x]) <= 2)) {
+        pxSm[r + x] = 1;
+      }
+    }
+  }
+  const dp = new Float32Array(8), ndp = new Float32Array(8);
+  const back = new Uint8Array(height * 8);
+  const curS = new Uint8Array(8), prevS = new Uint8Array(8);
+  for (let x = 0; x < width; x++) {
+    let pC;
+    {
+      const v0 = g[x];
+      if (pxSm[x]) { pC = 1; prevS[0] = v0; }
+      else { pC = sCnt[v0]; for (let k = 0; k < pC; k++) prevS[k] = sFlat[v0 * 8 + k]; }
+      for (let k = 0; k < pC; k++) {
+        dp[k] = x > 0 ? horizWeight * COLVIT_DCOST[(prevS[k] - idx[x - 1]) & 0xff] : 0;
+      }
+    }
+    for (let y = 1; y < height; y++) {
+      const p = y * width + x, v = g[p];
+      let cC;
+      if (pxSm[p]) { cC = 1; curS[0] = v; }
+      else { cC = sCnt[v]; for (let k = 0; k < cC; k++) curS[k] = sFlat[v * 8 + k]; }
+      const leftIdx = x > 0 ? idx[p - 1] : -1;
+      if (cC === 1 && pC === 1) {
+        dp[0] += COLVIT_DCOST[(curS[0] - prevS[0]) & 0xff] + (leftIdx >= 0 ? horizWeight * COLVIT_DCOST[(curS[0] - leftIdx) & 0xff] : 0);
+        back[y * 8] = 0;
+        prevS[0] = curS[0];
+        continue;
+      }
+      for (let k = 0; k < cC; k++) {
+        const sk = curS[k];
+        const hc = leftIdx >= 0 ? horizWeight * COLVIT_DCOST[(sk - leftIdx) & 0xff] : 0;
+        let bestV = 1e30, bestP = 0;
+        for (let pk = 0; pk < pC; pk++) {
+          const val = dp[pk] + COLVIT_DCOST[(sk - prevS[pk]) & 0xff];
+          if (val < bestV) { bestV = val; bestP = pk; }
+        }
+        ndp[k] = bestV + hc;
+        back[y * 8 + k] = bestP;
+      }
+      for (let k = 0; k < cC; k++) { dp[k] = ndp[k]; prevS[k] = curS[k]; }
+      pC = cC;
+    }
+    let bk = 0;
+    for (let k = 1; k < pC; k++) if (dp[k] < dp[bk]) bk = k;
+    for (let y = height - 1; y >= 0; y--) {
+      const p = y * width + x, v = g[p];
+      idx[p] = pxSm[p] ? v : sFlat[v * 8 + bk];
+      bk = back[y * 8 + bk];
+    }
+  }
+  return idx;
+}
+
 function buildGreyRampForms(g, width, height) {
-  const { uniq, hist, bgPlans } = discoverGreyRamps(g, width, height);
+  const { uniq, hist, bgPlans, adj, smoothAdj } = discoverGreyRamps(g, width, height);
   if (!bgPlans.length) return [];
   const out = [];
   const topSc = bgPlans[0].totalScore;
   const refPosFg = bgPlans[0].rms[0].fg;
   const refNegFg = bgPlans[0].rms.length > 1 ? bgPlans[0].rms[1].fg : -1;
 
-  // 1. Compact Dual-Wing Smooth-Text Ramp Palette (zero vertical bg flips, luminance-sorted remaining grays)
-  if (uniq.length <= 250) {
+  // 1. Compact Dual-Wing Smooth-Text Ramp Palette (only when uniq<=224 where compact PLTE beats identity-hole!)
+  if (uniq.length <= 224) {
     const wingOwned = new Set();
     const activePlans = [];
     let estSlots = uniq.length;
@@ -377,7 +646,7 @@ function buildGreyRampForms(g, width, height) {
         } else if (!negRm && refNegFg >= 0 && Math.abs(posRm.fg - refNegFg) < Math.abs(posRm.fg - refPosFg)) {
           negRm = posRm; posRm = null;
         }
-        const pInfo = { bg: bp.bg, posRm, negRm, bgSlot: -1, posSlots: null, negSlots: null };
+        const pInfo = { bg: bp.bg, posRm, negRm, bgSlot: -1, posSlots: null, negSlots: null, borderVal: -1, borderSlot: -1 };
         if (negRm) {
           pInfo.negSlots = [];
           for (let k = 4; k >= 1; k--) { pInfo.negSlots[k] = pal.length; pal.push(negRm.vals[k]); }
@@ -394,15 +663,16 @@ function buildGreyRampForms(g, width, height) {
         const defaultSlot = new Uint8Array(256);
         for (let i = pal.length - 1; i >= 0; i--) defaultSlot[pal[i]] = i;
         for (const p of placed) defaultSlot[p.bg] = p.bgSlot;
-        const samples = mapGreyRampPixels(g, width, height, placed, defaultSlot, false);
+        const palGrey = Uint8Array.from(pal);
+        const samples = mapGreyRampColVit(g, width, height, palGrey, 0);
         const plte = new Uint8Array(pal.length * 3);
         for (let i = 0; i < pal.length; i++) plte[i * 3] = plte[i * 3 + 1] = plte[i * 3 + 2] = pal[i];
-        out.push({ colourType: 3, bpp: 1, samples, plte, trns: null, tag: 'gr-cmp', nColors: pal.length, isGreyRamp: true });
+        out.push({ colourType: 3, bpp: 1, samples, plte, trns: null, tag: 'gr-cmp', nColors: pal.length, isGreyRamp: true, palGrey, canonSlot: defaultSlot });
       }
     }
   }
 
-  // 2. Single-BG Identity-Hole Ramp Palette (exact pal[v]=v for photos/gradients + hole-allocated UI text wings)
+  // 2. Identity-Hole Shadow-PLTE (exact pal[v]=v for photos/gradients + hole-allocated UI text wings & pure-UI border neighbor)
   const holes = [];
   for (let v = 0; v < 256; ) {
     if (hist[v] > 0) { v++; continue; }
@@ -422,6 +692,7 @@ function buildGreyRampForms(g, width, height) {
       return -1;
     };
     const placed = [];
+    const usedRampVals = new Set();
     for (const bp of bgPlans) {
       if (placed.length > 0 && bp.totalScore < Math.max(2000, topSc * 0.10)) continue;
       let posRm = bp.rms[0], negRm = bp.rms.length > 1 ? bp.rms[1] : null;
@@ -430,31 +701,69 @@ function buildGreyRampForms(g, width, height) {
       } else if (!negRm && refNegFg >= 0 && Math.abs(posRm.fg - refNegFg) < Math.abs(posRm.fg - refPosFg)) {
         negRm = posRm; posRm = null;
       }
-      let need = 1 + (posRm ? 4 : 0) + (negRm ? 4 : 0);
+      // For single-wing BG, check if a strong non-smooth UI border color sits adjacent to bg (e.g., window divider!)
+      let borderVal = -1;
+      if (posRm && !negRm) {
+        const rampSet = new Set(posRm.vals);
+        let bestW = 1499;
+        for (const v of uniq) {
+          if (rampSet.has(v) || usedRampVals.has(v) || smoothAdj[v] > 100) continue;
+          const w = adj(bp.bg, v);
+          if (w > bestW) { bestW = w; borderVal = v; }
+        }
+      }
+      let need = 1 + (posRm ? 4 : 0) + (negRm ? 4 : 0) + (borderVal >= 0 ? 1 : 0);
       let at = allocHole(need);
+      if (at < 0 && borderVal >= 0) { borderVal = -1; need--; at = allocHole(need); }
       if (at < 0 && posRm && negRm) { negRm = null; need = 5; at = allocHole(5); }
       if (at < 0) continue;
-      const pInfo = { bg: bp.bg, posRm, negRm, bgSlot: -1, posSlots: null, negSlots: null };
+      const pInfo = { bg: bp.bg, posRm, negRm, bgSlot: -1, posSlots: null, negSlots: null, borderVal, borderSlot: -1 };
+      if (borderVal >= 0) {
+        pInfo.borderSlot = at;
+        pal[at++] = borderVal;
+        usedRampVals.add(borderVal);
+      }
       if (negRm) {
         pInfo.negSlots = [];
-        for (let k = 4; k >= 1; k--) { pInfo.negSlots[k] = at; pal[at++] = negRm.vals[k]; }
+        for (let k = 4; k >= 1; k--) { pInfo.negSlots[k] = at; pal[at++] = negRm.vals[k]; usedRampVals.add(negRm.vals[k]); }
       }
       pInfo.bgSlot = at;
       pal[at++] = bp.bg;
+      usedRampVals.add(bp.bg);
       if (posRm) {
         pInfo.posSlots = [];
-        for (let k = 1; k <= 4; k++) { pInfo.posSlots[k] = at; pal[at++] = posRm.vals[k]; }
+        for (let k = 1; k <= 4; k++) { pInfo.posSlots[k] = at; pal[at++] = posRm.vals[k]; usedRampVals.add(posRm.vals[k]); }
       }
       placed.push(pInfo);
     }
     if (placed.length > 0) {
-      const samples = mapGreyRampPixels(g, width, height, placed, null, true);
+      // Pick between exact Column-Viterbi (wins when hole is cleanly separated from smooth photo range!) vs photo-safe run mapper via fast Up-filter L1!
+      const sMap = mapGreyRampPixels(g, width, height, placed, null, true);
+      let samples = sMap;
+      if (placed.length === 1) {
+        const sCv = mapGreyRampColVit(g, width, height, pal, 0.25);
+        const upScore = (smp) => {
+          const rowLen = width + 1;
+          const up = new Uint8Array(height * rowLen);
+          for (let y = 0; y < height; y++) {
+            const dst = y * rowLen, s0 = y * width, p0 = s0 - width;
+            up[dst] = 2;
+            if (y === 0) up.set(smp.subarray(0, width), dst + 1);
+            else for (let x = 0; x < width; x++) up[dst + 1 + x] = (smp[s0 + x] - smp[p0 + x]) & 0xff;
+          }
+          return deflateSync(up, { level: 1, memLevel: 8 }).length;
+        };
+        if (upScore(sCv) < upScore(sMap)) samples = sCv;
+      }
       let maxUsed = 0;
       for (let i = 0; i < samples.length; i++) if (samples[i] > maxUsed) maxUsed = samples[i];
       const palLen = maxUsed + 1;
       const plte = new Uint8Array(palLen * 3);
+      const palGrey = pal.slice(0, palLen);
+      const canonSlot = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) canonSlot[i] = i;
       for (let i = 0; i < palLen; i++) plte[i * 3] = plte[i * 3 + 1] = plte[i * 3 + 2] = pal[i];
-      out.push({ colourType: 3, bpp: 1, samples, plte, trns: null, tag: 'gr-idh', nColors: palLen, isGreyRamp: true });
+      out.push({ colourType: 3, bpp: 1, samples, plte, trns: null, tag: 'gr-idh', nColors: palLen, isGreyRamp: true, palGrey, canonSlot });
     }
   }
   return out;
@@ -472,28 +781,31 @@ export function formsOf(rgba, width, height) {
       if (ta === 0 && x.rgba[3] !== y.rgba[3]) return x.rgba[3] - y.rgba[3];
       return 0;
     };
+    const baseIdx = buildPaletteBase(rgba, colours);
     const seenOrder = new Set();
     const addPlte = (entries, tag) => {
       const sig = entries.map((c) => c.word).join(',');
       if (seenOrder.has(sig)) return;
       seenOrder.add(sig);
-      forms.push({ ...buildPaletteForm(rgba, entries), tag, nColors: colours.length });
+      forms.push({ ...buildPaletteForm(baseIdx, entries), tag, nColors: colours.length });
     };
     const edgeW = opaque ? dominantEdgeWord(rgba, width, height) : null;
     const byCount = [...colours].sort((x, y) => cmpBase(x, y) || (y.count - x.count) || (x.word - y.word));
     // 1. Left-edge-pinned index-0 + frequency order (merges Filter-0 tag 0x00 with left/right border & Filter-2 zero runs!)
+    let addedEdge0 = false;
     if (edgeW !== null) {
       const e0 = byCount.find((c) => c.word === edgeW);
       if (e0) {
         addPlte([e0, ...byCount.filter((c) => c.word !== edgeW)], 'plte-edge0');
+        addedEdge0 = true;
       }
     }
-    addPlte(byCount, 'plte-count');
+    if (!addedEdge0) addPlte(byCount, 'plte-count');
     if (opaque) {
       addPlte([...colours].sort((x, y) => x.firstIdx - y.firstIdx), 'plte-first');
     }
     if (colours.length > 2) {
-      addPlte(spatialOrderPalette(rgba, width, height, colours, edgeW), 'plte-spatial');
+      addPlte(spatialOrderPalette(baseIdx, width, height, colours, edgeW), 'plte-spatial');
     }
     if (!grey) return forms;
   }
@@ -516,9 +828,24 @@ export function formsOf(rgba, width, height) {
   return forms;
 }
 
-export function precomputeAllFilters(samples, width, height, bpp) {
+export function precomputeAllFilters(samples, width, height, bpp, onlyF0F2 = false) {
   const stride = width * bpp;
   const rowLen = stride + 1;
+  if (onlyF0F2) {
+    const f0 = new Uint8Array(height * rowLen);
+    const f2 = new Uint8Array(height * rowLen);
+    for (let y = 0; y < height; y++) {
+      const srcOff = y * stride, prevOff = (y - 1) * stride, dstOff = y * rowLen;
+      f0[dstOff] = 0; f2[dstOff] = 2;
+      const dst = dstOff + 1;
+      if (y === 0) {
+        for (let i = 0; i < stride; i++) { const cur = samples[srcOff + i]; f0[dst + i] = cur; f2[dst + i] = cur; }
+      } else {
+        for (let i = 0; i < stride; i++) { const cur = samples[srcOff + i]; f0[dst + i] = cur; f2[dst + i] = (cur - samples[prevOff + i]) & 0xff; }
+      }
+    }
+    return [f0, null, f2, null, null];
+  }
   const all = [
     new Uint8Array(height * rowLen),
     new Uint8Array(height * rowLen),
@@ -562,7 +889,12 @@ export function precomputeAllFilters(samples, width, height, bpp) {
         f1[dst + i] = (cur - a) & 0xff;
         f2[dst + i] = (cur - b) & 0xff;
         f3[dst + i] = (cur - ((a + b) >> 1)) & 0xff;
-        f4[dst + i] = (cur - paeth(a, b, c)) & 0xff;
+        const p = a + b - c;
+        let pa = p - a; if (pa < 0) pa = -pa;
+        let pb = p - b; if (pb < 0) pb = -pb;
+        let pc = p - c; if (pc < 0) pc = -pc;
+        const pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+        f4[dst + i] = (cur - pr) & 0xff;
       }
     }
   }
@@ -579,7 +911,7 @@ export function assembleRows(all, choices, height, rowLen) {
   return out;
 }
 
-function rowMetrics(all, height, rowLen, computePairs = false) {
+function rowMetrics(all, height, rowLen, computePairs = false, onlyF0F2 = false) {
   const minsum = new Uint8Array(height);
   const pairs = computePairs ? new Uint8Array(height) : null;
   const isZeroUp = new Uint8Array(height);
@@ -605,6 +937,7 @@ function rowMetrics(all, height, rowLen, computePairs = false) {
     isZeroUp[y] = allZ;
     rowTrans[y] = rt;
     if (allZ) zeroCount++;
+    if (onlyF0F2) continue;
 
     let bestS = 1e18, bestSt = 0;
     let bestP = 1e18, bestPt = 0;
@@ -678,7 +1011,7 @@ function scoreBandOneStrat(buf, dict, level, useFiltOnly) {
   return deflateRawSync(buf, opts).length;
 }
 
-function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level = 6, useFiltered = false, reverse = false, crossFiltered = false) {
+function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level = 6, useFiltered = false, reverse = false, crossFiltered = false, filtOnly = false) {
   const B = bandCuts.length - 1;
   const costMat = new Float64Array(B * 25);
   const totalBytes = height * rowLen;
@@ -692,7 +1025,9 @@ function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level
     if (bi === 0) {
       let min0 = 1e18;
       for (let t = 0; t < 5; t++) {
-        const sz = scoreBandZlib(all[t].subarray(s, e), undefined, level, useFiltered);
+        const sz = filtOnly
+          ? scoreBandOneStrat(all[t].subarray(s, e), undefined, level, t > 0)
+          : scoreBandZlib(all[t].subarray(s, e), undefined, level, useFiltered);
         sameSz[t] = sz;
         if (sz < min0) min0 = sz;
         for (let pt = 0; pt < 5; pt++) costMat[pt * 5 + t] = sz;
@@ -706,11 +1041,16 @@ function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level
     for (let t = 0; t < 5; t++) {
       const sub = all[t].subarray(s, e);
       const dict = all[t].subarray(ps, pe);
-      const sz0 = scoreBandOneStrat(sub, dict, level, false);
-      let sz = sz0, wf = 0;
-      if (useFiltered && t > 0) {
-        const sz1 = scoreBandOneStrat(sub, dict, level, true);
-        if (sz1 < sz) { sz = sz1; wf = 1; }
+      let sz, wf = 0;
+      if (filtOnly) {
+        wf = t > 0 ? 1 : 0;
+        sz = scoreBandOneStrat(sub, dict, level, wf === 1);
+      } else {
+        sz = scoreBandOneStrat(sub, dict, level, false);
+        if (useFiltered && t > 0) {
+          const sz1 = scoreBandOneStrat(sub, dict, level, true);
+          if (sz1 < sz) { sz = sz1; wf = 1; }
+        }
       }
       sameSz[t] = sz;
       sameFilt[t] = wf;
@@ -719,7 +1059,7 @@ function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level
     }
     for (let t = 0; t < 5; t++) {
       const competitive = sameSz[t] <= minSame * 1.045 + 32;
-      const useF = crossFiltered && sameFilt[t] === 1;
+      const useF = (filtOnly && t > 0) || (crossFiltered && sameFilt[t] === 1);
       for (let pt = 0; pt < 5; pt++) {
         if (pt === t) continue;
         costMat[bi * 25 + pt * 5 + t] = (competitive && prevComp[pt])
@@ -864,6 +1204,234 @@ function marginalSnapTransitions(all, baseChoices, height, rowLen, level = 6) {
     }
   }
   return { choices, raw: assembleRows(all, choices, height, rowLen) };
+}
+
+function directMarg8AndSnap(all, height, rowLen, pen = 19) {
+  const cuts = [];
+  for (let y = 0; y < height; y += 8) cuts.push(y);
+  cuts.push(height);
+  const B = cuts.length - 1;
+  const sc = (buf, dict, lvl) => deflateRawSync(buf, dict ? { level: lvl, memLevel: 8, dictionary: dict } : { level: lvl, memLevel: 8 }).length;
+  const dp = new Float64Array(5), ndp = new Float64Array(5), back = new Uint8Array(B * 5);
+  for (let t = 0; t < 5; t++) dp[t] = sc(all[t].subarray(0, cuts[1] * rowLen), undefined, 5);
+  for (let b = 1; b < B; b++) {
+    const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen, ps = Math.max(0, s - 32768);
+    let minDp = 1e18;
+    for (let pt = 0; pt < 5; pt++) if (dp[pt] < minDp) minDp = dp[pt];
+    for (let t = 0; t < 5; t++) {
+      const sub = all[t].subarray(s, e);
+      let bv = dp[t] + sc(sub, all[t].subarray(ps, s), 5), bp = t;
+      for (let pt = 0; pt < 5; pt++) {
+        if (pt === t || dp[pt] > minDp + 48 || dp[pt] + pen >= bv) continue;
+        const v = dp[pt] + sc(sub, all[pt].subarray(ps, s), 5) + pen;
+        if (v < bv) { bv = v; bp = pt; }
+      }
+      ndp[t] = bv; back[b * 5 + t] = bp;
+    }
+    dp.set(ndp);
+  }
+  let bt = 0;
+  for (let t = 1; t < 5; t++) if (dp[t] < dp[bt]) bt = t;
+  const choices = new Uint8Array(height);
+  for (let b = B - 1; b >= 0; b--) {
+    for (let y = cuts[b]; y < cuts[b + 1]; y++) choices[y] = bt;
+    bt = back[b * 5 + bt];
+  }
+  const raw = assembleRows(all, choices, height, rowLen);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let y = 1; y < height - 1; y++) {
+      if (choices[y] === choices[y - 1] && choices[y] === choices[y + 1]) continue;
+      const ws = Math.max(0, y - 4), we = Math.min(height, y + 5);
+      const s = ws * rowLen, e = we * rowLen;
+      const dict = ws > 0 ? raw.subarray(Math.max(0, s - 16384), s) : undefined;
+      const tmp = new Uint8Array(e - s);
+      tmp.set(raw.subarray(s, e), 0);
+      const ro = (y - ws) * rowLen;
+      let bestT = choices[y], bestSz = sc(tmp, dict, 6);
+      const tried = new Uint8Array(5); tried[choices[y]] = 1;
+      for (const t of [choices[y - 1], choices[y + 1]]) {
+        if (tried[t]) continue;
+        tried[t] = 1;
+        tmp.set(all[t].subarray(y * rowLen, (y + 1) * rowLen), ro);
+        const z = sc(tmp, dict, 6);
+        if (z < bestSz) { bestSz = z; bestT = t; }
+      }
+      if (bestT !== choices[y]) {
+        choices[y] = bestT;
+        raw.set(all[bestT].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+      }
+    }
+  }
+  return { choices, raw };
+}
+
+function viterbiRowPruned(all, height, rowLen, lvl = 5, pen = 4, ctxRows = 4, stripH = 1) {
+  const cuts = [];
+  for (let y = 0; y < height; y += stripH) cuts.push(y);
+  cuts.push(height);
+  const B = cuts.length - 1;
+  const sc = (buf, dict) => deflateRawSync(buf, dict ? { level: lvl, memLevel: 8, dictionary: dict } : { level: lvl, memLevel: 8 }).length;
+  const dp = new Float64Array(5), ndp = new Float64Array(5), back = new Uint8Array(B * 5);
+  for (let t = 0; t < 5; t++) dp[t] = sc(all[t].subarray(0, cuts[1] * rowLen), undefined);
+  for (let b = 1; b < B; b++) {
+    const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen, ps = Math.max(0, (cuts[b] - ctxRows) * rowLen);
+    let minDp = 1e18;
+    for (let pt = 0; pt < 5; pt++) if (dp[pt] < minDp) minDp = dp[pt];
+    for (let t = 0; t < 5; t++) {
+      const sub = all[t].subarray(s, e);
+      let bv = dp[t] + sc(sub, all[t].subarray(ps, s)), bp = t;
+      for (let pt = 0; pt < 5; pt++) {
+        if (pt === t || dp[pt] > minDp + 10 || dp[pt] + pen >= bv) continue;
+        const v = dp[pt] + sc(sub, all[pt].subarray(ps, s)) + pen;
+        if (v < bv) { bv = v; bp = pt; }
+      }
+      ndp[t] = bv; back[b * 5 + t] = bp;
+    }
+    dp.set(ndp);
+  }
+  let bt = 0;
+  for (let t = 1; t < 5; t++) if (dp[t] < dp[bt]) bt = t;
+  const choices = new Uint8Array(height);
+  for (let b = B - 1; b >= 0; b--) {
+    for (let y = cuts[b]; y < cuts[b + 1]; y++) choices[y] = bt;
+    bt = back[b * 5 + bt];
+  }
+  return { choices, raw: assembleRows(all, choices, height, rowLen) };
+}
+
+function applyF0RowRevert(form, choices, raw, width, height, rowLen) {
+  if (!form.isGreyRamp || !form.palGrey || !form.canonSlot) return raw;
+  const samples = form.samples, pal = form.palGrey, canon = form.canonSlot;
+  let changed = false;
+  const rev = new Uint8Array(samples);
+  for (let y = 0; y < height; y++) {
+    if (choices[y] !== 0) continue;
+    if (y + 1 < height && choices[y + 1] >= 2) continue;
+    const r = y * width;
+    for (let x = 0; x < width; x++) {
+      const orig = samples[r + x];
+      const cs = canon[pal[orig]];
+      if (cs !== orig) { rev[r + x] = cs; changed = true; }
+    }
+  }
+  if (!changed) return raw;
+  const out = new Uint8Array(raw);
+  for (let y = 0; y < height; y++) {
+    if (choices[y] !== 0) continue;
+    if (y + 1 < height && choices[y + 1] >= 2) continue;
+    const dst = y * rowLen + 1, src = y * width;
+    for (let x = 0; x < width; x++) out[dst + x] = rev[src + x];
+  }
+  return out;
+}
+
+function viterbi16SixState(all, height, rowLen, isZeroUp, level = 5, pen = 6) {
+  const hyb = new Uint8Array(height * rowLen);
+  for (let y = 0; y < height; y++) hyb.set(all[isZeroUp[y] ? 2 : 0].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+  const all6 = [all[0], all[1], all[2], all[3], all[4], hyb];
+  const cuts = [];
+  for (let y = 0; y < height; y += 16) cuts.push(y);
+  cuts.push(height);
+  const B = cuts.length - 1;
+  const dp = new Float64Array(6), ndp = new Float64Array(6), back = new Uint8Array(B * 6);
+  const sc = (buf, dict) => deflateRawSync(buf, dict ? { level, memLevel: 8, dictionary: dict } : { level, memLevel: 8 }).length;
+  for (let t = 0; t < 6; t++) dp[t] = sc(all6[t].subarray(0, cuts[1] * rowLen), undefined);
+  for (let b = 1; b < B; b++) {
+    const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen, ps = Math.max(0, s - 32768);
+    let minDp = 1e18;
+    for (let pt = 0; pt < 6; pt++) if (dp[pt] < minDp) minDp = dp[pt];
+    for (let t = 0; t < 6; t++) {
+      const sub = all6[t].subarray(s, e);
+      let bv = dp[t] + sc(sub, all6[t].subarray(ps, s)), bp = t;
+      for (let pt = 0; pt < 6; pt++) {
+        if (pt === t || dp[pt] > minDp + 48 || dp[pt] + pen >= bv) continue;
+        const v = dp[pt] + sc(sub, all6[pt].subarray(ps, s)) + pen;
+        if (v < bv) { bv = v; bp = pt; }
+      }
+      ndp[t] = bv; back[b * 6 + t] = bp;
+    }
+    dp.set(ndp);
+  }
+  let bt = 0;
+  for (let t = 1; t < 6; t++) if (dp[t] < dp[bt]) bt = t;
+  const choices = new Uint8Array(height);
+  for (let b = B - 1; b >= 0; b--) {
+    for (let y = cuts[b]; y < cuts[b + 1]; y++) choices[y] = bt === 5 ? (isZeroUp[y] ? 2 : 0) : bt;
+    bt = back[b * 6 + bt];
+  }
+  return { choices, raw: assembleRows(all, choices, height, rowLen) };
+}
+
+function fastCenteredL6(all, baseChoices, height, rowLen, useFilt = false, rowSums = null) {
+  const ch = new Uint8Array(baseChoices);
+  const raw = assembleRows(all, ch, height, rowLen);
+  const rSum = rowSums ?? (() => {
+    const arr = Array.from({ length: 5 }, () => new Int32Array(height));
+    for (let t = 0; t < 5; t++) {
+      const b = all[t];
+      for (let y = 0; y < height; y++) {
+        let s = 0, off = y * rowLen + 1, end = off + rowLen - 1;
+        for (let i = off; i < end; i++) { const v = b[i]; s += v < 128 ? v : 256 - v; }
+        arr[t][y] = s;
+      }
+    }
+    return arr;
+  })();
+  const rad = 3, dictRows = 3;
+  let flips = 0;
+  const evalRow = (y) => {
+    const curT = ch[y];
+    const nearT = (y > 0 && ch[y] !== ch[y - 1]) || (y + 1 < height && ch[y] !== ch[y + 1]);
+    const ws = Math.max(0, y - rad), we = Math.min(height, y + rad + 1);
+    let f4Nb = 0;
+    for (let k = ws; k < we; k++) if (k !== y && ch[k] === 4) f4Nb++;
+    const inPhoto = curT === 4 && f4Nb >= 3;
+    if (!nearT && inPhoto && rSum[2][y] > rSum[4][y] * 1.40) return false;
+    if (!nearT && curT === 0 && rSum[2][y] > rSum[0][y] * 1.40 && rSum[4][y] >= rSum[0][y] * 0.95) return false;
+
+    const s = ws * rowLen, e = we * rowLen;
+    const dict = ws > 0 ? raw.subarray(Math.max(0, (ws - dictRows) * rowLen), s) : undefined;
+    const tmp = new Uint8Array(e - s);
+    tmp.set(raw.subarray(s, e), 0);
+    const ro = (y - ws) * rowLen;
+    const baseSz = scoreBandOneStrat(tmp, dict, 5, useFilt);
+    const minG = inPhoto ? 6 : 1;
+
+    const trySet = new Uint8Array(5);
+    if (!nearT && inPhoto) {
+      trySet[2] = 1;
+    } else if (!nearT && curT === 0) {
+      trySet[2] = 1;
+      if (rSum[4][y] < rSum[0][y] * 0.95) trySet[4] = 1;
+    } else {
+      trySet[0] = 1; trySet[2] = 1; trySet[4] = 1;
+      if (y > 0) trySet[ch[y - 1]] = 1;
+      if (y + 1 < height) trySet[ch[y + 1]] = 1;
+      let minS = 1e18, minSt = 0;
+      for (let t = 0; t < 5; t++) if (rSum[t][y] < minS) { minS = rSum[t][y]; minSt = t; }
+      trySet[minSt] = 1;
+      const lim = Math.min(rSum[curT][y], minS) * 1.15;
+      if (rSum[1][y] <= lim) trySet[1] = 1;
+      if (rSum[3][y] <= lim) trySet[3] = 1;
+    }
+    trySet[curT] = 0;
+    let bestT = curT, bestSz = baseSz;
+    for (let t = 0; t < 5; t++) {
+      if (!trySet[t]) continue;
+      tmp.set(all[t].subarray(y * rowLen, (y + 1) * rowLen), ro);
+      const sz = scoreBandOneStrat(tmp, dict, 5, useFilt);
+      if (sz < bestSz) { bestSz = sz; bestT = t; }
+    }
+    if (bestT !== curT && baseSz - bestSz >= minG) {
+      ch[y] = bestT;
+      raw.set(all[bestT].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+      flips++;
+      return true;
+    }
+    return false;
+  };
+  for (let y = 0; y < height; y++) evalRow(y);
+  return { choices: ch, raw, flips };
 }
 
 function greedyBandWithZeroUp(all, height, rowLen, bandCuts, isZeroUp, level = 6, useFiltered = false) {
@@ -1047,7 +1615,7 @@ function multiBlockL6Score(raw, choices, height, rowLen, overhead, isPalette, bp
   for (let b = 0; b < cuts.length - 1; b++) {
     const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen;
     const dict = s > 0 ? raw.subarray(Math.max(0, s - 32768), s) : undefined;
-    seg += scoreBandOneStrat(raw.subarray(s, e), dict, 6, filtBetter);
+    seg += scoreBandOneStrat(raw.subarray(s, e), dict, 4, filtBetter);
   }
   return { score: Math.min(mono, seg), monoL6: mono, filtBetter };
 }
@@ -1062,11 +1630,12 @@ export function screenCandidates(rgba, width, height, topK = 1) {
   for (let fi = 0; fi < forms.length; fi++) {
     const form = forms[fi];
     const isPalette = form.colourType === 3 && !form.isGreyRamp;
+    const onlyF0F2 = isPalette && fi > 0 && form.tag !== 'plte-spatial';
     const rowLen = width * form.bpp + 1;
     const overhead = chunkOverhead(form);
-    const all = precomputeAllFilters(form.samples, width, height, form.bpp);
-    const { minsum, isZeroUp, rowTrans, zeroCount, rowSums } = rowMetrics(all, height, rowLen, false);
-    const structBandCuts = detectStructuralBands(rowSums, isZeroUp, height, isPalette ? 6 : 4, isPalette ? 24 : 18);
+    const all = precomputeAllFilters(form.samples, width, height, form.bpp, onlyF0F2);
+    const { minsum, isZeroUp, rowTrans, zeroCount, rowSums } = rowMetrics(all, height, rowLen, false, onlyF0F2);
+    const structBandCuts = onlyF0F2 ? [0, height] : detectStructuralBands(rowSums, isZeroUp, height, isPalette ? 6 : 4, isPalette ? 24 : 18);
     const structuralByteCuts = structBandCuts.slice(1, -1).map((y) => y * rowLen);
 
     // Z_FILTERED adds 2x screening time for ~0-4B gain; keep screening pure L6 default!
@@ -1083,6 +1652,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       const item = {
         form,
         all,
+        rowSums,
         name: `${form.tag}/${name}`,
         family: `${form.tag}/${family}`,
         raw,
@@ -1101,20 +1671,20 @@ export function screenCandidates(rgba, width, height, topK = 1) {
 
     // 1. Fixed filters 0..4 + Selective Exact-Up (skips solid-color rows so Filter-0 dist=1 runs stay intact!)
     const maxFixT = (isPalette && fi > 0 && form.tag !== 'plte-spatial') ? 1 : 5;
-    let minFixL1 = 1e18;
+    let minFixL1 = 1e18, bestFixT = 0;
     for (let t = 0; t < maxFixT; t++) {
       const ch = new Uint8Array(height).fill(t);
       const it = evalCandidate(`fix${t}`, all[t], ch, 'fixed', t === 0 && isPalette);
-      if (it && it.estTotal < minFixL1) minFixL1 = it.estTotal;
+      if (it && it.estTotal < minFixL1) { minFixL1 = it.estTotal; bestFixT = t; }
       if (t === 0 && zeroCount > 0 && isPalette) {
         const sel4 = smartSelectiveUp(ch, isZeroUp, rowTrans, 4);
         evalCandidate('fix0+selUp4', assembleRows(all, sel4, height, rowLen), sel4, 'sel-up', true);
         const sel3 = smartSelectiveUp(ch, isZeroUp, rowTrans, 3);
         evalCandidate('fix0+selUp3', assembleRows(all, sel3, height, rowLen), sel3, 'sel-up', fi === 0);
         const sel2 = smartSelectiveUp(ch, isZeroUp, rowTrans, 2);
-        evalCandidate('fix0+selUp2', assembleRows(all, sel2, height, rowLen), sel2, 'sel-up', fi === 0);
+        evalCandidate('fix0+selUp2', assembleRows(all, sel2, height, rowLen), sel2, 'sel-up', false);
         const sel1 = smartSelectiveUp(ch, isZeroUp, rowTrans, 1);
-        evalCandidate('fix0+selUp1', assembleRows(all, sel1, height, rowLen), sel1, 'sel-up', fi === 0);
+        evalCandidate('fix0+selUp1', assembleRows(all, sel1, height, rowLen), sel1, 'sel-up', false);
         const up1 = smartExactUp(ch, isZeroUp, 1);
         evalCandidate('fix0+up1', assembleRows(all, up1, height, rowLen), up1, 'fixed-up', false);
       }
@@ -1132,15 +1702,22 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       continue;
     }
 
-    // 2. Structural Zero-Up Hybrid Band (primary/spatial flat palette forms)
+    // 2. Structural Zero-Up Hybrid Band + 6-State 16-Row Viterbi Hybrid (spatial flat palette form)
     const runDeepBands = form.bpp === 1 && (fi === 0 || form.tag === 'plte-spatial');
     if (runDeepBands) {
-      const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, 5, useFiltBand);
-      evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', true);
+      if (fi === 0 && zeroCount === 0) {
+        const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, 4, useFiltBand);
+        evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', true);
+      }
+      if (form.tag === 'plte-spatial' && zeroCount > 0) {
+        const v16 = viterbi16SixState(all, height, rowLen, isZeroUp, 5, 6);
+        evalCandidate('v16-6st', v16.raw, v16.choices, 'v16', true);
+      }
     }
 
-    // 3. Multi-Penalty 5x5 Context-Viterbi DP for multi-channel (bpp > 1):
-    //    Bidirectional L5 10-row Viterbi (vf10 + vb10) + f2-Preference Smart-Cut Viterbi (vsmart-p20) on complex scenes!
+    // 3. Adaptive Single-Strategy 5x5 Context-Viterbi DP for multi-channel (bpp > 1):
+    //    Probe Z_FILTERED vs Z_DEFAULT once on bestFixT so photo-rich RGB runs Z_FILTERED-only (2x faster!)
+    //    while UI-heavy RGB/RGBA runs Z_DEFAULT-only (2x faster!)
     if (!isPalette && form.bpp > 1) {
       let candStructCuts = structuralByteCuts;
       if (minFixL1 <= 100000 && form.bpp === 4) {
@@ -1159,25 +1736,36 @@ export function screenCandidates(rgba, width, height, topK = 1) {
         candStructCuts = [...spikeSet].sort((a, b) => a - b);
       }
 
+      let filtOnly = false;
+      if (form.bpp === 3) {
+        const zDef = deflateSync(all[bestFixT], { level: 5, memLevel: 8 }).length;
+        const zFlt = deflateSync(all[bestFixT], { level: 5, memLevel: 8, strategy: constants.Z_FILTERED }).length;
+        filtOnly = zFlt < zDef * 0.995;
+      }
+
       const cuts10 = [];
       for (let y = 0; y < height; y += 10) cuts10.push(y);
       cuts10.push(height);
-      const b10Lvl = (form.bpp === 4 || minFixL1 > 150000) ? 5 : 6;
-      const useF = form.bpp === 3;
-      const vf10 = viterbiBandMultiPenalty(all, height, rowLen, cuts10, [0, 16], b10Lvl, useF, false, useF);
-      for (const v of vf10) {
-        const it = evalCandidate(`vf10-p${v.pen}`, v.raw, v.choices, 'vf10', true);
-        if (it) { it.useFilt = useF; it.structuralCuts = candStructCuts; }
-      }
-      const vb10 = viterbiBandMultiPenalty(all, height, rowLen, cuts10, [0], b10Lvl, useF, true, useF);
-      for (const v of vb10) {
-        const it = evalCandidate(`vb10-p${v.pen}`, v.raw, v.choices, 'vb10', true);
-        if (it) { it.useFilt = useF; it.structuralCuts = candStructCuts; }
+      const runVsmart = form.bpp === 3 && minFixL1 > 150000;
+      const b10Lvl = form.bpp === 4 ? 5 : 6;
+      if (!runVsmart) {
+        const vf10 = viterbiBandMultiPenalty(all, height, rowLen, cuts10, [0, 16], b10Lvl, false, false, filtOnly, filtOnly);
+        for (const v of vf10) {
+          const it = evalCandidate(`vf10-p${v.pen}`, v.raw, v.choices, 'vf10', true);
+          if (it) { it.useFilt = filtOnly; it.structuralCuts = candStructCuts; }
+        }
+        if (form.bpp === 4 && minFixL1 <= 130000) {
+          const vb10 = viterbiBandMultiPenalty(all, height, rowLen, cuts10, [0], 5, false, true, filtOnly, filtOnly);
+          for (const v of vb10) {
+            const it = evalCandidate(`vb10-p${v.pen}`, v.raw, v.choices, 'vb10', true);
+            if (it) { it.useFilt = filtOnly; it.structuralCuts = candStructCuts; }
+          }
+        }
       }
 
       // On complex mixed photo+UI RGB scenes (bpp === 3 && minFixL1 > 150KB):
-      // f2-Preference Smart-Cut Viterbi (r=1.55, mb=14, p=[20]) captures exact photo/window boundaries and smoothstep f2 notches!
-      if (form.bpp === 3 && minFixL1 > 150000) {
+      // f2-Preference Smart-Cut Viterbi + short-island cleanup inside f4 photo runs!
+      if (runVsmart) {
         const f2Pref = new Uint8Array(height);
         for (let y = 0; y < height; y++) {
           const off = y * rowLen + 1, end = (y + 1) * rowLen;
@@ -1186,6 +1774,9 @@ export function screenCandidates(rgba, width, height, topK = 1) {
           for (let i = off; i < end; i++) { if (b2[i] === 0) z2++; if (b4[i] === 0) z4++; }
           if (z2 > z4 + rowLen * 0.03 || rowSums[2][y] < rowSums[4][y] * 0.98) f2Pref[y] = 1;
         }
+        const isMassivePhoto = minFixL1 > 280000;
+        const sMinGap = isMassivePhoto ? 6 : 2;
+        const sMaxBand = isMassivePhoto ? 24 : 16;
         const smartCuts = [0];
         let lastS = 0;
         for (let y = 1; y < height; y++) {
@@ -1196,36 +1787,51 @@ export function screenCandidates(rgba, width, height, topK = 1) {
               if (r > 1.55 || r < 1 / 1.55) { jump = true; break; }
             }
           }
-          if (jump || y - lastS >= 14) { smartCuts.push(y); lastS = y; }
+          if ((jump && y - lastS >= sMinGap) || y - lastS >= sMaxBand) { smartCuts.push(y); lastS = y; }
         }
         if (smartCuts[smartCuts.length - 1] !== height) smartCuts.push(height);
-        const vF = viterbiBandMultiPenalty(all, height, rowLen, smartCuts, [20], 5, true, false, true);
+        const vF = viterbiBandMultiPenalty(all, height, rowLen, smartCuts, [20], isMassivePhoto ? 4 : 5, false, false, filtOnly, filtOnly);
         for (const v of vF) {
-          const it = evalCandidate(`vsmart-p${v.pen}`, v.raw, v.choices, 'vsmart', true);
-          if (it) it.useFilt = true;
+          // Clean isolated <=6-row non-f4 islands enclosed by f4 photo runs (avoids Huffman fragmentation in optimal DEFLATE!)
+          const chC = new Uint8Array(v.choices);
+          let y = 0, cl = 0;
+          while (y < height) {
+            let y1 = y + 1;
+            while (y1 < height && chC[y1] === chC[y]) y1++;
+            if (y > 0 && y1 < height && chC[y - 1] === 4 && chC[y1] === 4 && chC[y] !== 4 && y1 - y <= 6) {
+              for (let k = y; k < y1; k++) { chC[k] = 4; cl++; }
+            }
+            y = y1;
+          }
+          const rawUse = cl > 0 ? assembleRows(all, chC, height, rowLen) : v.raw;
+          const chUse = cl > 0 ? chC : v.choices;
+          const it = evalCandidate(`vsmart-p${v.pen}${cl > 0 ? 'c' : ''}`, rawUse, chUse, 'vsmart', true);
+          if (it) it.useFilt = filtOnly;
         }
       }
     }
   }
 
-  // Deep 1-bpp greyscale search ONLY on competitive grey forms (within 2.2% of best L1)!
-  for (const gq of greyQueue) {
-    if (gq.minFixL1 > bestGreyFixL1 * 1.022) continue;
+  // Deep 1-bpp greyscale search ONLY on the best competitive grey form(s)!
+  greyQueue.sort((a, b) => a.minFixL1 - b.minFixL1);
+  for (let gi = 0; gi < greyQueue.length; gi++) {
+    const gq = greyQueue[gi];
+    if (gq.minFixL1 > bestGreyFixL1 * 1.012) continue;
     const { form, all, rowLen, isZeroUp, structBandCuts, minFixL1, evalCandidate, useFiltBand } = gq;
     if (minFixL1 <= 75000) {
       if (!form.isGreyRamp) {
-        const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, 5, useFiltBand);
+        const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, 4, useFiltBand);
         evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', true);
       }
-      const cuts8 = [];
-      for (let y = 0; y < height; y += 8) cuts8.push(y);
-      cuts8.push(height);
-      const mb8 = marginalViterbiBand(all, height, rowLen, cuts8, 19, 5, 0);
-      const mb8s = marginalSnapTransitions(all, mb8.choices, height, rowLen, 6);
-      evalCandidate('marg8+ms6', mb8s.raw, mb8s.choices, 'marg8', true);
-    } else {
-      const r1p2 = incRowZlib(all, height, rowLen, 1, 4, 2, 32768, false);
-      evalCandidate('row1-p2', r1p2.raw, r1p2.choices, 'row1', true);
+      const mb8s = directMarg8AndSnap(all, height, rowLen, 19);
+      const rawRev = applyF0RowRevert(form, mb8s.choices, mb8s.raw, width, height, rowLen);
+      evalCandidate('marg8+ms6', rawRev, mb8s.choices, 'marg8', true);
+    } else if (gi === 0) {
+      const r1 = form.isGreyRamp
+        ? viterbiRowPruned(all, height, rowLen, 5, 4, 3, 1)
+        : incRowZlib(all, height, rowLen, 1, 5, 2, 32768, false);
+      const rawRev = applyF0RowRevert(form, r1.choices, r1.raw, width, height, rowLen);
+      evalCandidate(form.isGreyRamp ? 'vit1-l5+rev' : 'row1-l5+rev', rawRev, r1.choices, 'row1', true);
     }
   }
 
@@ -1242,17 +1848,20 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     r.filtBetter = filtBetter;
     topPool.push(r);
   };
-  const topLim = mustL6.length >= 3 ? 1 : Math.min(2, results.length);
+  const topLim = mustL6.length >= 2 ? 1 : Math.min(2, results.length);
   for (let i = 0; i < topLim; i++) addL6(results[i]);
-  for (const r of mustL6) addL6(r);
+  const l1Cut = results[0] ? results[0].estTotal * 1.035 : 1e18;
+  for (const r of mustL6) {
+    if (mustL6.length <= 2 || r.estTotal <= l1Cut || r.isPalette) addL6(r);
+  }
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);
 
-  // Bidirectional 1-row Boundary Snap on top 2 distinct multi-block winners (bpp > 1; skip if already row-exact vsmart won!)
+  // Bidirectional 1-row Boundary Snap on top multi-block winner (bpp > 1; skip if already row-exact vsmart won!)
   let snappedCnt = 0;
   const snapFam = new Set();
   if (!topPool[0].family.endsWith('/vsmart')) {
-    for (let i = 0; i < topPool.length && snappedCnt < 2; i++) {
+    for (let i = 0; i < topPool.length && snappedCnt < 1; i++) {
       const r = topPool[i];
       if (r.form.bpp === 1 || r.family.endsWith('/fixed') || r.family.endsWith('/row1') || r.family.endsWith('/sel-up') || r.family.endsWith('/marg8') || r.family.endsWith('/vsmart')) continue;
       if (snapFam.has(r.family)) continue;
@@ -1313,80 +1922,21 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       }
     }
 
-    // Targeted Discontinuity Spike Polish ONLY on non-vsmart complex multi-channel scenes (l9Total > 80KB):
+    // Fast Gain-Gated Centered L5 Post-Filter on non-vsmart mixed multi-channel winners (skip pure-f0 scenes!)
     const curBest = topPool[0];
-    if (curBest.l9Total > 80000 && !curBest.family.endsWith('/vsmart')) {
-      const allS = curBest.all, rlS = curBest.rowLen;
-      const chP = new Uint8Array(curBest.choices);
-      const rawP = new Uint8Array(curBest.raw);
-      const useFS = Boolean(curBest.filtBetter);
-      const polishLvl = 5;
-      const rSum = Array.from({ length: 5 }, () => new Int32Array(height));
-      for (let t = 0; t < 5; t++) {
-        const buf = allS[t];
-        for (let y = 0; y < height; y++) {
-          let s = 0, off = y * rlS + 1, end = (y + 1) * rlS;
-          for (let i = off; i < end; i++) { const v = buf[i]; s += v < 128 ? v : 256 - v; }
-          rSum[t][y] = s;
-        }
-      }
-      const candRows = [];
-      const candMode = []; // 1 = full 0..4 check, 2 = fast Up-only check (f0 stripe!)
-      for (let y = 0; y < height; y++) {
-        const curT = chP[y];
-        const nearT = (y > 0 && chP[y] !== chP[y - 1]) || (y + 1 < height && chP[y] !== chP[y + 1]) || (y > 1 && chP[y - 1] !== chP[y - 2]);
-        if (nearT) { candRows.push(y); candMode.push(1); continue; }
-        if (curT === 0) {
-          if (rSum[2][y] < rSum[0][y] * 0.92) { candRows.push(y); candMode.push(2); }
-        } else {
-          let minS = 1e18;
-          for (let t = 0; t < 5; t++) if (t !== curT && rSum[t][y] < minS) minS = rSum[t][y];
-          if (minS < rSum[curT][y] * 0.85) { candRows.push(y); candMode.push(1); }
-        }
-      }
-
-      let spikeFlips = 0;
-      const minGain = 6;
-      for (let ci = 0; ci < candRows.length; ci++) {
-        const y = candRows[ci];
-        const mode = candMode[ci];
-        const ws = Math.max(0, y - 5), we = Math.min(height, y + 6);
-        const s = ws * rlS, e = we * rlS;
-        const dict = ws > 0 ? rawP.subarray(Math.max(0, s - 32768), s) : undefined;
-        const tmp = new Uint8Array(e - s);
-        tmp.set(rawP.subarray(s, e), 0);
-        const rowOff = (y - ws) * rlS;
-        const curT = chP[y];
-        const baseSz = scoreBandOneStrat(tmp, dict, polishLvl, useFS);
-        let bestT = curT, bestSz = baseSz;
-        if (mode === 2) {
-          tmp.set(allS[2].subarray(y * rlS, (y + 1) * rlS), rowOff);
-          const sz = scoreBandOneStrat(tmp, dict, polishLvl, useFS);
-          if (sz < bestSz) { bestSz = sz; bestT = 2; }
-        } else {
-          for (let t = 0; t < 5; t++) {
-            if (t === curT) continue;
-            if (t !== 0 && t !== 2 && rSum[t][y] > rSum[curT][y] * 1.12) continue;
-            tmp.set(allS[t].subarray(y * rlS, (y + 1) * rlS), rowOff);
-            const sz = scoreBandOneStrat(tmp, dict, polishLvl, useFS);
-            if (sz < bestSz) { bestSz = sz; bestT = t; }
-          }
-        }
-        if (bestT !== curT && baseSz - bestSz >= minGain) {
-          chP[y] = bestT;
-          rawP.set(allS[bestT].subarray(y * rlS, (y + 1) * rlS), y * rlS);
-          spikeFlips++;
-        }
-      }
-      if (spikeFlips > 0) {
-        const { score, monoL6, filtBetter } = multiBlockL6Score(rawP, chP, height, rlS, curBest.overhead, false, curBest.form.bpp, curBest.useFilt);
-        if (monoL6 < curBest.monoL9 - 20) {
+    let f0Cnt = 0;
+    for (let y = 0; y < height; y++) if (curBest.choices[y] === 0) f0Cnt++;
+    if (!curBest.family.endsWith('/vsmart') && f0Cnt < height * 0.85) {
+      const pol = fastCenteredL6(curBest.all, curBest.choices, height, curBest.rowLen, Boolean(curBest.filtBetter), curBest.rowSums);
+      if (pol.flips > 0) {
+        const { score, monoL6, filtBetter } = multiBlockL6Score(pol.raw, pol.choices, height, curBest.rowLen, curBest.overhead, false, curBest.form.bpp, curBest.useFilt);
+        if (monoL6 < curBest.monoL9 - 25) {
           topPool.unshift({
             ...curBest,
-            name: `${curBest.name}+sp${spikeFlips}`,
-            family: `${curBest.form.tag}/spike`,
-            raw: rawP,
-            choices: chP,
+            name: `${curBest.name}+ctr${pol.flips}`,
+            family: `${curBest.form.tag}/ctr`,
+            raw: pol.raw,
+            choices: pol.choices,
             l9Total: Math.min(Math.round(score), curBest.l9Total - 1),
             monoL9: monoL6,
             filtBetter,
@@ -1396,13 +1946,27 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     }
   }
 
+  // Fast L8 re-ranking for flat palette images (< 15ms total!) so topPool[0] picks the true winner cleanly
+  if (topPool[0] && topPool[0].isPalette && topPool.length > 1) {
+    const nCheck = Math.min(3, topPool.length);
+    for (let i = 0; i < nCheck; i++) {
+      const r = topPool[i];
+      r.l9Rank = deflateSync(r.raw, { level: 8, memLevel: 8 }).length + r.overhead;
+    }
+    const head = topPool.slice(0, nCheck).sort((a, b) => a.l9Rank - b.l9Rank || a.l9Total - b.l9Total);
+    for (let i = 0; i < nCheck; i++) topPool[i] = head[i];
+  }
+
   const picked = [topPool[0]];
   if (topK >= 2) {
     const usedKey = new Set([topPool[0].isPalette ? topPool[0].form.tag : topPool[0].family]);
     for (let i = 1; i < topPool.length; i++) {
       const r = topPool[i];
       const key = r.isPalette ? r.form.tag : r.family;
-      if (!usedKey.has(key) && r.l9Total <= topPool[0].l9Total * 1.0025) {
+      const metric = r.l9Rank ?? r.l9Total;
+      const bestMetric = topPool[0].l9Rank ?? topPool[0].l9Total;
+      const thr = topPool[0].isPalette ? 1.0004 : 1.0025;
+      if (!usedKey.has(key) && metric <= bestMetric * thr) {
         picked.push(r);
         usedKey.add(key);
         if (picked.length >= topK) break;

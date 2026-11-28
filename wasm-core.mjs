@@ -86,6 +86,7 @@ function strBytes(s) {
 }
 
 const I32 = 0x7f;
+const I64 = 0x7e;
 const F32 = 0x7d;
 const V128 = 0x7b;
 const VOID = 0x40;
@@ -123,6 +124,11 @@ class FnBuilder {
   tee(l) { this.code.push(0x22, ...uleb(l)); return this; }
   loadI32(off = 0) { this.code.push(0x28, 2, ...uleb(off)); return this; }
   loadI32U(off = 0) { this.code.push(0x28, 0, ...uleb(off)); return this; }
+  loadI64U(off = 0) { this.code.push(0x29, 0, ...uleb(off)); return this; }
+  i64Eqz() { return this.op(0x50); }
+  i64Ctz() { return this.op(0x7a); }
+  i64Xor() { return this.op(0x85); }
+  i32WrapI64() { return this.op(0xa7); }
   loadF32(off = 0) { this.code.push(0x2a, 2, ...uleb(off)); return this; }
   loadU8(off = 0) { this.code.push(0x2d, 0, ...uleb(off)); return this; }
   loadU16(off = 0) { this.code.push(0x2f, 1, ...uleb(off)); return this; }
@@ -190,9 +196,9 @@ class FnBuilder {
 }
 
 function compileWasmModule() {
-  // ---- Function 0: buildMatchTable(n, bpp, maxDepthBT4, maxChainHC3, numStrides) -> mPtr ----
-  const f0 = new FnBuilder([I32, I32, I32, I32, I32], [I32]);
-  const n = 0, bpp = 1, maxDepth = 2, maxHC3 = 3, numStrides = 4;
+  // ---- Function 0: buildMatchTable(n, bpp, maxDepthBT4, maxChainHC3, numStrides, exLimit) -> mPtr ----
+  const f0 = new FnBuilder([I32, I32, I32, I32, I32, I32], [I32]);
+  const n = 0, bpp = 1, maxDepth = 2, maxHC3 = 3, numStrides = 4, exLimit = 5;
   const i = f0.addLocal(I32);
   const j = f0.addLocal(I32);
   const mPtr = f0.addLocal(I32);
@@ -235,20 +241,26 @@ function compileWasmModule() {
   const pk0 = f0.addLocal(I32);
   const bitK = f0.addLocal(I32);
   const keepSymMask = f0.addLocal(I32);
+  const diff64 = f0.addLocal(I64);
 
   const emitExtendMatch = () => {
     f0.block(() => f0.loop(() => {
-      f0.get(l).get(maxL4).gtS().brIf(1);
-      f0.get(cur).get(l).add().loadI32U(OFF_DATA)
-        .get(i).get(l).add().loadI32U(OFF_DATA).ne().brIf(1);
-      f0.get(l).i32c(4).add().set(l);
-      f0.br(0);
-    }));
-    f0.block(() => f0.loop(() => {
       f0.get(l).get(maxL).geS().brIf(1);
-      f0.get(cur).get(l).add().loadU8(OFF_DATA)
-        .get(i).get(l).add().loadU8(OFF_DATA).ne().brIf(1);
-      f0.get(l).i32c(1).add().set(l);
+      f0.get(cur).get(l).add().loadI64U(OFF_DATA)
+        .get(i).get(l).add().loadI64U(OFF_DATA).i64Xor().tee(diff64).i64Eqz().if_(
+        () => {
+          f0.get(l).i32c(8).add().tee(l).get(maxL).geS().if_(() => {
+            f0.get(maxL).set(l);
+            f0.br(3);
+          });
+        },
+        () => {
+          f0.get(l).get(diff64).i64Ctz().i32WrapI64().i32c(3).shrU().add().tee(l).get(maxL).gtS().if_(() => {
+            f0.get(maxL).set(l);
+          });
+          f0.br(2);
+        }
+      );
       f0.br(0);
     }));
   };
@@ -750,10 +762,10 @@ function compileWasmModule() {
           f0.get(keepSymMask).i32c(1).get(ds).shl().and().i32c(0).ne().if_(
             () => { f0.i32c(1).set(k); },
             () => {
-              f0.get(ex).i32c(6).ltS().if_(
+              f0.get(ex).get(exLimit).ltS().if_(
                 () => { f0.i32c(1).set(k); },
                 () => {
-                  f0.get(l).get(ex).i32c(6).sub().i32c(2).shl().loadI32(OFF_EX_MAX).gtS().if_(() => {
+                  f0.get(l).get(ex).get(exLimit).sub().i32c(2).shl().loadI32(OFF_EX_MAX).gtS().if_(() => {
                     f0.i32c(1).set(k);
                   });
                 }
@@ -825,6 +837,7 @@ function compileWasmModule() {
   const vInf = f1.addLocal(V128);
   const v0123 = f1.addLocal(V128);
   const v4567 = f1.addLocal(V128);
+  const v8888 = f1.addLocal(V128);
   const vBaseD = f1.addLocal(V128);
   const vBasePack0 = f1.addLocal(V128);
   const vBasePack1 = f1.addLocal(V128);
@@ -843,6 +856,7 @@ function compileWasmModule() {
   f1.v128Const(f32x4ConstBytes(1e30, 1e30, 1e30, 1e30)).set(vInf);
   f1.v128Const(i32x4ConstBytes(0, 1, 2, 3)).set(v0123);
   f1.v128Const(i32x4ConstBytes(4, 5, 6, 7)).set(v4567);
+  f1.v128Const(i32x4ConstBytes(8, 8, 8, 8)).set(v8888);
 
   f1.i32c(0).set(addr);
   f1.get(pLen).i32c(4).add().i32c(2).shl().set(lEnd4);
@@ -905,10 +919,10 @@ function compileWasmModule() {
 
     // Helper to relax lengths [pL..segEnd] with (baseD, distShift) using 8-lane SIMD128 + scalar tail
     const emitRelaxRange = () => {
-      // SIMD128 relaxation when >= 4 lengths in segment
+      // SIMD128 relaxation when >= 4 lengths in segment (vBasePack0/1 hoisted with v8888 increment!)
       f1.get(pL).i32c(3).add().get(segEnd).leS().if_(() => {
         f1.get(baseD).f32x4Splat().set(vBaseD);
-        f1.get(distShift).i32x4Splat().tee(vPack).get(v0123).i32x4Add().set(vBasePack0);
+        f1.get(distShift).get(pL).add().i32x4Splat().tee(vPack).get(v0123).i32x4Add().set(vBasePack0);
         f1.get(vPack).get(v4567).i32x4Add().set(vBasePack1);
         f1.get(pL).i32c(2).shl().set(lAddr);
         f1.get(relBytes).get(lAddr).add().set(addr);
@@ -928,18 +942,20 @@ function compileWasmModule() {
             f1.get(vMask0).v128AnyTrue().if_(() => {
               f1.get(addr).get(vCand0).get(vDp0).get(vMask0).v128Bitselect().storeV128(OFF_DP);
               f1.get(addr)
-                .get(vBasePack0).get(lAddr).i32c(2).shrU().i32x4Splat().i32x4Add()
+                .get(vBasePack0)
                 .get(addr).loadV128(OFF_BACK).get(vMask0).v128Bitselect()
                 .storeV128(OFF_BACK);
             });
             f1.get(vMask1).v128AnyTrue().if_(() => {
               f1.get(addr).get(vCand1).get(vDp1).get(vMask1).v128Bitselect().storeV128(OFF_DP + 16);
               f1.get(addr)
-                .get(vBasePack1).get(lAddr).i32c(2).shrU().i32x4Splat().i32x4Add()
+                .get(vBasePack1)
                 .get(addr).loadV128(OFF_BACK + 16).get(vMask1).v128Bitselect()
                 .storeV128(OFF_BACK + 16);
             });
           });
+          f1.get(vBasePack0).get(v8888).i32x4Add().set(vBasePack0);
+          f1.get(vBasePack1).get(v8888).i32x4Add().set(vBasePack1);
           f1.get(lAddr).i32c(32).add().set(lAddr);
           f1.get(addr).i32c(32).add().set(addr);
           f1.br(0);
@@ -951,7 +967,7 @@ function compileWasmModule() {
           f1.get(vCand0).get(vDp0).f32x4Lt().tee(vMask0).v128AnyTrue().if_(() => {
             f1.get(addr).get(vCand0).get(vDp0).get(vMask0).v128Bitselect().storeV128(OFF_DP);
             f1.get(addr)
-              .get(vBasePack0).get(lAddr).i32c(2).shrU().i32x4Splat().i32x4Add()
+              .get(vBasePack0)
               .get(addr).loadV128(OFF_BACK).get(vMask0).v128Bitselect()
               .storeV128(OFF_BACK);
           });
@@ -989,7 +1005,7 @@ function compileWasmModule() {
       f1.get(segEnd).i32c(3).geS().if_(() => {
         f1.get(base).get(dCost).fadd().set(baseD);
         f1.get(pk).i32c(0x01fffe00).and().set(distShift);
-        // Check generalized 258-streak right here when segEnd == 258 & pRem >= 516!
+        // Exact lossless 258-streak fast path when segEnd == 258 & pRem >= 516
         f1.get(segEnd).i32c(258).eq().get(pRem).i32c(516).geS().and().if_(() => {
           f1.get(pos).i32c(258).add().i32c(2).shl().loadI32(OFF_MOFF).set(mi);
           f1.get(pos).i32c(259).add().i32c(2).shl().loadI32(OFF_MOFF).get(mi).sub().get(mCnt).eq().if_(() => {
@@ -1162,7 +1178,7 @@ function compileWasmModule() {
 
   const typeSec = section(1, [
     3,
-    0x60, 5, I32, I32, I32, I32, I32, 1, I32,
+    0x60, 6, I32, I32, I32, I32, I32, I32, 1, I32,
     0x60, 2, I32, I32, 1, F32,
     0x60, 2, I32, I32, 1, I32,
   ]);
