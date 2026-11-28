@@ -159,6 +159,7 @@ class FnBuilder {
   leS() { return this.op(0x4c); }
   geS() { return this.op(0x4e); }
   flt() { return this.op(0x5d); }
+  fle() { return this.op(0x5f); }
   add() { return this.op(0x6a); }
   sub() { return this.op(0x6b); }
   mul() { return this.op(0x6c); }
@@ -467,6 +468,8 @@ function compileWasmModule() {
           });
         });
       });
+      // After probing d=1 (j=0 for bpp=1) and d=bpp (j=1 for bpp>1), if either hit maxL (258), no larger stride can beat ex=0!
+      f0.get(j).get(bpp).i32c(1).gtS().eq().get(topLen).get(maxL).eq().and().brIf(1);
       f0.get(j).i32c(1).add().set(j);
       f0.br(0);
     }));
@@ -821,6 +824,7 @@ function compileWasmModule() {
   const dCost = f1.addLocal(F32);
   const dCost2 = f1.addLocal(F32);
   const minDC = f1.addLocal(F32);
+  const minGlobalDC = f1.addLocal(F32);
   const vInf = f1.addLocal(V128);
   const v0123 = f1.addLocal(V128);
   const v4567 = f1.addLocal(V128);
@@ -836,6 +840,7 @@ function compileWasmModule() {
   const vPack = f1.addLocal(V128);
 
   f1.get(pEnd).get(pStart).sub().set(pLen);
+  f1.i32c(120).loadF32(OFF_DIST_FULL).set(minGlobalDC);
 
   // SIMD128 init DP[0..pLen+4] = 1e30, then DP[0] = 0
   f1.v128Const(f32x4ConstBytes(1e30, 1e30, 1e30, 1e30)).set(vInf);
@@ -974,18 +979,37 @@ function compileWasmModule() {
       }));
     };
 
-    // Fast bypass when mCnt == 0 or mCnt == 1 (skips OFF_FRONT_* table completely — hits ~55-66% of all bytes!)
-    f1.get(mCnt).i32c(1).leS().if_(() => {
-      f1.get(mCnt).i32c(1).eq().if_(() => {
-        f1.get(mStart).i32c(2).shl().loadI32(OFF_MPACK).set(pk);
-        f1.get(pk).i32c(511).and().set(segEnd);
-        f1.get(segEnd).get(pRem).gtS().if_(() => { f1.get(pRem).set(segEnd); });
-        f1.get(segEnd).i32c(3).geS().if_(() => {
-          f1.get(base).get(pk).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL).fadd().set(baseD);
-          f1.get(pk).i32c(0x01fffe00).and().set(distShift);
-          f1.i32c(3).set(pL);
-          emitRelaxRange();
+    // Fast bypass when mCnt <= 1, OR when longest bucket (mStart) already achieves minGlobalDC (fCnt == 1 guaranteed!)
+    f1.get(mCnt).i32c(0).eq().if_(() => {
+      f1.get(rel).i32c(1).add().set(rel);
+      f1.br(1);
+    });
+    f1.get(mStart).i32c(2).shl().loadI32(OFF_MPACK).set(pk);
+    f1.get(pk).i32c(25).shrU().i32c(2).shl().loadF32(OFF_DIST_FULL).set(dCost);
+    f1.get(mCnt).i32c(1).eq().get(dCost).get(minGlobalDC).fle().or().if_(() => {
+      f1.get(pk).i32c(511).and().set(segEnd);
+      f1.get(segEnd).get(pRem).gtS().if_(() => { f1.get(pRem).set(segEnd); });
+      f1.get(segEnd).i32c(3).geS().if_(() => {
+        f1.get(base).get(dCost).fadd().set(baseD);
+        f1.get(pk).i32c(0x01fffe00).and().set(distShift);
+        // Check generalized 258-streak right here when segEnd == 258 & pRem >= 516!
+        f1.get(segEnd).i32c(258).eq().get(pRem).i32c(516).geS().and().if_(() => {
+          f1.get(pos).i32c(258).add().i32c(2).shl().loadI32(OFF_MOFF).set(mi);
+          f1.get(pos).i32c(259).add().i32c(2).shl().loadI32(OFF_MOFF).get(mi).sub().get(mCnt).eq().if_(() => {
+            f1.get(mi).i32c(2).shl().loadI32(OFF_MPACK).get(pk).eq().if_(() => {
+              f1.get(baseD).i32c(258 * 4).loadF32(OFF_LEN_FULL).fadd().set(cand);
+              f1.get(relBytes).i32c(258 * 4).add().set(nxt);
+              f1.get(cand).get(nxt).loadF32(OFF_DP).flt().if_(() => {
+                f1.get(nxt).get(cand).storeF32(OFF_DP);
+                f1.get(nxt).get(distShift).i32c(258).or().storeI32(OFF_BACK);
+              });
+              f1.get(rel).i32c(1).add().set(rel);
+              f1.br(5);
+            });
+          });
         });
+        f1.i32c(3).set(pL);
+        emitRelaxRange();
       });
       f1.get(rel).i32c(1).add().set(rel);
       f1.br(1);
@@ -1029,6 +1053,8 @@ function compileWasmModule() {
               f1.i32c(1).set(fCnt);
             }
           );
+          // Once minDC reaches global minimum distance cost, no shorter bucket can ever enter the frontier!
+          f1.get(dCost).get(minGlobalDC).fle().brIf(3);
         });
       });
       f1.get(mi).i32c(1).add().set(mi);
@@ -1185,7 +1211,7 @@ export function getWasmCore(distToSym, lenBase, lenToSym, lenToExtra, distExtra)
     litCost: new Float32Array(buf, OFF_LIT_COST, 286),
     lenFull: new Float32Array(buf, OFF_LEN_FULL, 259),
     bktCost: new Float32Array(buf, OFF_BKT_COST, 29),
-    distFull: new Float32Array(buf, OFF_DIST_FULL, 30),
+    distFull: new Float32Array(buf, OFF_DIST_FULL, 31),
     strides: new Int32Array(buf, OFF_STRIDES, 24),
     litFreq: new Uint32Array(buf, OFF_LIT_FREQ, 286),
     distFreq: new Uint32Array(buf, OFF_DIST_FREQ, 30),

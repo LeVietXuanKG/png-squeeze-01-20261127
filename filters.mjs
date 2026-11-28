@@ -764,10 +764,11 @@ function multiBlockL6Score(raw, choices, height, rowLen, overhead, isPalette, bp
 
   const unsplitTrans = Math.max(0, rawTrans - segTrans);
   let seg = 6 + overhead + segTrans * (bpp === 1 ? 10 : 4) + unsplitTrans * (bpp === 1 ? 8 : 3);
+  const segLvl = bpp > 1 ? 5 : 6;
   for (let b = 0; b < cuts.length - 1; b++) {
     const s = cuts[b] * rowLen, e = cuts[b + 1] * rowLen;
     const dict = s > 0 ? raw.subarray(Math.max(0, s - 32768), s) : undefined;
-    seg += scoreBandOneStrat(raw.subarray(s, e), dict, 6, filtBetter);
+    seg += scoreBandOneStrat(raw.subarray(s, e), dict, segLvl, filtBetter);
   }
   return { score: Math.min(mono, seg), monoL6: mono, filtBetter };
 }
@@ -820,7 +821,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     // 1. Fixed filters 0..4 + Selective Exact-Up (skips solid-color rows so Filter-0 dist=1 runs stay intact!)
     for (let t = 0; t < 5; t++) {
       const ch = new Uint8Array(height).fill(t);
-      evalCandidate(`fix${t}`, all[t], ch, 'fixed', t === 0);
+      evalCandidate(`fix${t}`, all[t], ch, 'fixed', t === 0 && (isPalette || form.bpp === 1));
       if (t === 0 && zeroCount > 0 && isPalette) {
         const sel4 = smartSelectiveUp(ch, isZeroUp, rowTrans, 4);
         evalCandidate('fix0+selUp4', assembleRows(all, sel4, height, rowLen), sel4, 'sel-up', true);
@@ -899,7 +900,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     r.filtBetter = filtBetter;
     topPool.push(r);
   };
-  for (let i = 0; i < Math.min(4, results.length); i++) addL6(results[i]);
+  for (let i = 0; i < Math.min(2, results.length); i++) addL6(results[i]);
   for (const r of mustL6) addL6(r);
 
   topPool.sort((a, b) => a.l9Total - b.l9Total || a.monoL9 - b.monoL9);

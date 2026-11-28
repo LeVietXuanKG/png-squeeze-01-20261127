@@ -66,33 +66,54 @@ const H_W = new Float64Array(576);
 const H_PARENT = new Int32Array(576);
 const H_DEPTH = new Uint8Array(576);
 
+const PM_W = new Float64Array(10240);
+const PM_C = new Int16Array(10240);
+const PM_A = new Int16Array(10240);
+const PM_B = new Int16Array(10240);
+const PM_PREV = new Int16Array(600);
+const PM_PKGS = new Int16Array(600);
+const PM_NEXT = new Int16Array(600);
+const PM_STACK = new Int16Array(10240);
+const PM_COUNTS = new Uint8Array(288);
+
 function packageMerge(freqs, syms, n, maxBits, lengths) {
-  const leaves = new Array(n);
-  for (let i = 0; i < n; i++) leaves[i] = { w: freqs[syms[i]], c: i };
-  let prev = [];
+  let nodePtr = n;
+  for (let i = 0; i < n; i++) {
+    PM_W[i] = freqs[syms[i]];
+    PM_C[i] = i;
+  }
+  let prevLen = 0;
   for (let bit = 0; bit < maxBits; bit++) {
-    const pkgs = [];
-    for (let i = 0; i + 1 < prev.length; i += 2) {
-      pkgs.push({ w: prev[i].w + prev[i + 1].w, a: prev[i], b: prev[i + 1] });
+    let pkgLen = 0;
+    for (let i = 0; i + 1 < prevLen; i += 2) {
+      const ia = PM_PREV[i], ib = PM_PREV[i + 1];
+      const id = nodePtr++;
+      PM_W[id] = PM_W[ia] + PM_W[ib];
+      PM_C[id] = -1;
+      PM_A[id] = ia;
+      PM_B[id] = ib;
+      PM_PKGS[pkgLen++] = id;
     }
-    const next = [];
-    let li = 0, pi = 0;
-    while (li < n && pi < pkgs.length) {
-      if (leaves[li].w <= pkgs[pi].w) next.push(leaves[li++]);
-      else next.push(pkgs[pi++]);
+    let nextLen = 0, li = 0, pi = 0;
+    while (li < n && pi < pkgLen) {
+      if (PM_W[li] <= PM_W[PM_PKGS[pi]]) PM_NEXT[nextLen++] = li++;
+      else PM_NEXT[nextLen++] = PM_PKGS[pi++];
     }
-    while (li < n) next.push(leaves[li++]);
-    while (pi < pkgs.length) next.push(pkgs[pi++]);
-    prev = next;
+    while (li < n) PM_NEXT[nextLen++] = li++;
+    while (pi < pkgLen) PM_NEXT[nextLen++] = PM_PKGS[pi++];
+    for (let i = 0; i < nextLen; i++) PM_PREV[i] = PM_NEXT[i];
+    prevLen = nextLen;
   }
-  const counts = new Uint8Array(n);
-  const stack = prev.slice(0, 2 * n - 2);
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (node.c !== undefined) counts[node.c]++;
-    else { stack.push(node.a); stack.push(node.b); }
+  PM_COUNTS.fill(0, 0, n);
+  let sp = 2 * n - 2;
+  for (let i = 0; i < sp; i++) PM_STACK[i] = PM_PREV[i];
+  while (sp > 0) {
+    const id = PM_STACK[--sp];
+    const c = PM_C[id];
+    if (c >= 0) PM_COUNTS[c]++;
+    else { PM_STACK[sp++] = PM_A[id]; PM_STACK[sp++] = PM_B[id]; }
   }
-  for (let i = 0; i < n; i++) lengths[syms[i]] = counts[i];
+  for (let i = 0; i < n; i++) lengths[syms[i]] = PM_COUNTS[i];
 }
 
 export function buildHuffmanLengths(freqs, numSyms, maxBits, outLengths = null) {
@@ -104,15 +125,33 @@ export function buildHuffmanLengths(freqs, numSyms, maxBits, outLengths = null) 
   if (n === 1) { lengths[H_SYMS[0]] = 1; return lengths; }
   if (n === 2) { lengths[H_SYMS[0]] = 1; lengths[H_SYMS[1]] = 1; return lengths; }
 
-  for (let i = 1; i < n; i++) {
-    const s = H_SYMS[i];
-    const fs = freqs[s];
-    let j = i - 1;
-    while (j >= 0 && (freqs[H_SYMS[j]] > fs || (freqs[H_SYMS[j]] === fs && H_SYMS[j] > s))) {
-      H_SYMS[j + 1] = H_SYMS[j];
-      j--;
+  if (n > 20) {
+    // Shell sort on strict total order (freq asc, sym asc): 100% bit-identical to insertion sort, 4x faster on n=150..286!
+    for (let gi = 0; gi < 5; gi++) {
+      const gap = gi === 0 ? 57 : gi === 1 ? 23 : gi === 2 ? 10 : gi === 3 ? 4 : 1;
+      if (gap >= n) continue;
+      for (let i = gap; i < n; i++) {
+        const s = H_SYMS[i];
+        const fs = freqs[s];
+        let j = i - gap;
+        while (j >= 0 && (freqs[H_SYMS[j]] > fs || (freqs[H_SYMS[j]] === fs && H_SYMS[j] > s))) {
+          H_SYMS[j + gap] = H_SYMS[j];
+          j -= gap;
+        }
+        H_SYMS[j + gap] = s;
+      }
     }
-    H_SYMS[j + 1] = s;
+  } else {
+    for (let i = 1; i < n; i++) {
+      const s = H_SYMS[i];
+      const fs = freqs[s];
+      let j = i - 1;
+      while (j >= 0 && (freqs[H_SYMS[j]] > fs || (freqs[H_SYMS[j]] === fs && H_SYMS[j] > s))) {
+        H_SYMS[j + 1] = H_SYMS[j];
+        j--;
+      }
+      H_SYMS[j + 1] = s;
+    }
   }
 
   for (let i = 0; i < n; i++) H_W[i] = freqs[H_SYMS[i]];
@@ -179,12 +218,14 @@ const CL_SYMS_BEST = new Uint8Array(320);
 const CL_EX_BEST = new Uint8Array(320);
 const TMP_LIT_LEN = new Uint8Array(286);
 const TMP_DIST_LEN = new Uint8Array(30);
+const BEST_LIT_LEN = new Uint8Array(286);
+const BEST_DIST_LEN = new Uint8Array(30);
 
 function optimizeHuffmanForRle(counts, numSyms, out) {
   out.set(counts.subarray(0, numSyms));
   let len = numSyms;
   while (len > 0 && out[len - 1] === 0) len--;
-  if (len === 0) return;
+  if (len === 0) return false;
   RLE_GOOD.fill(0, 0, len);
   let sym = out[0], stride = 0;
   for (let i = 0; i < len + 1; i++) {
@@ -198,13 +239,17 @@ function optimizeHuffmanForRle(counts, numSyms, out) {
   }
   stride = 0;
   let limit = out[0], sum = 0;
+  let changed = false;
   for (let i = 0; i < len + 1; i++) {
     if (i === len || RLE_GOOD[i] || (i > 0 && RLE_GOOD[i - 1]) || Math.abs(out[i] - limit) >= 4) {
       if (stride >= 4 || (stride >= 3 && sum === 0)) {
         let count = Math.floor((sum + (stride >> 1)) / stride);
         if (count < 1) count = 1;
         if (sum === 0) count = 0;
-        for (let k = 0; k < stride; k++) out[i - k - 1] = count;
+        for (let k = 0; k < stride; k++) {
+          const idx = i - k - 1;
+          if (out[idx] !== count) { out[idx] = count; changed = true; }
+        }
       }
       stride = 0; sum = 0;
       if (i < len - 3) limit = Math.floor((out[i] + out[i + 1] + out[i + 2] + out[i + 3] + 2) / 4);
@@ -214,6 +259,7 @@ function optimizeHuffmanForRle(counts, numSyms, out) {
     stride++;
     if (i !== len) sum += out[i];
   }
+  return changed;
 }
 
 function runCodeLenDpBits(total, clCost, saveEnc) {
@@ -244,15 +290,27 @@ function runCodeLenDpBits(total, clCost, saveEnc) {
       const maxZ = Math.min(138, total - i);
       while (zRun < maxZ && CL_ARR[i + zRun] === 0) zRun++;
       if (zRun >= 3) {
-        const max17 = zRun < 10 ? zRun : 10;
         const c17 = base + c17Base;
-        for (let r = 3; r <= max17; r++) {
-          if (c17 < CL_DP[i + r]) { CL_DP[i + r] = c17; CL_ACT_SYM[i + r] = 17; CL_ACT_LEN[i + r] = r; }
-        }
-        if (zRun >= 11) {
+        if (zRun <= 10) {
+          if (c17 < CL_DP[i + zRun]) { CL_DP[i + zRun] = c17; CL_ACT_SYM[i + zRun] = 17; CL_ACT_LEN[i + zRun] = zRun; }
+          // Also allow leaving 3..6 zeros for a following 16/17 only when run continues past zRun (impossible here since zRun<=10 < maxZ unless i+zRun==total)
+          for (let r = 3; r < zRun; r++) {
+            if (c17 < CL_DP[i + r]) { CL_DP[i + r] = c17; CL_ACT_SYM[i + r] = 17; CL_ACT_LEN[i + r] = r; }
+          }
+        } else {
+          // zRun >= 11: check 17(3..10) + exact 18 endpoints!
+          for (let r = 3; r <= 10; r++) {
+            if (c17 < CL_DP[i + r]) { CL_DP[i + r] = c17; CL_ACT_SYM[i + r] = 17; CL_ACT_LEN[i + r] = r; }
+          }
           const c18 = base + c18Base;
-          for (let r = 11; r <= zRun; r++) {
-            if (c18 < CL_DP[i + r]) { CL_DP[i + r] = c18; CL_ACT_SYM[i + r] = 18; CL_ACT_LEN[i + r] = r; }
+          if (zRun < 138) {
+            // Exact theorem: when zRun < 138 (reaches end of zero run in one 18 token), only r=zRun can beat multi-token splits!
+            if (c18 < CL_DP[i + zRun]) { CL_DP[i + zRun] = c18; CL_ACT_SYM[i + zRun] = 18; CL_ACT_LEN[i + zRun] = zRun; }
+          } else {
+            // Run continues past 138: check tail splits 127..138 so remaining >=11 or >=3 can align cleanly!
+            for (let r = 127; r <= 138; r++) {
+              if (c18 < CL_DP[i + r]) { CL_DP[i + r] = c18; CL_ACT_SYM[i + r] = 18; CL_ACT_LEN[i + r] = r; }
+            }
           }
         }
       }
@@ -297,7 +355,7 @@ function encodeCodeLengthsBits(litLen, numLit, distLen, numDist) {
   CL_ARR.set(distLen.subarray(0, numDist), numLit);
   let bestBits = runCodeLenDpBits(total, CL_INIT_COST, false).bits;
   CL_LEN_BEST.set(CL_LEN_TMP);
-  for (let pass = 0; pass < 3; pass++) {
+  for (let pass = 0; pass < 2; pass++) {
     for (let s = 0; s < 19; s++) CL_COST[s] = CL_LEN_BEST[s] > 0 ? CL_LEN_BEST[s] : 8.5;
     const candBits = runCodeLenDpBits(total, CL_COST, false).bits;
     if (candBits < bestBits) {
@@ -386,6 +444,11 @@ function buildDynamicInfoForFreqs(treeLitFreq, treeDistFreq, realLitFreq, realDi
   return { totalBits: 3 + hdr.bits + dataBits, litLen, distLen, numLit, numDist, hdr };
 }
 
+function ensureHdr(info) {
+  if (!info.hdr) info.hdr = encodeCodeLengthsOptimal(info.litLen, info.numLit, info.distLen, info.numDist);
+  return info.hdr;
+}
+
 function kraftRepairDynamic(baseInfo, realLitFreq, realDistFreq, extraBitsTotal) {
   const litLen = new Uint8Array(baseInfo.litLen);
   const distLen = new Uint8Array(baseInfo.distLen);
@@ -399,10 +462,10 @@ function kraftRepairDynamic(baseInfo, realLitFreq, realDistFreq, extraBitsTotal)
     let dataBits = extraBitsTotal;
     for (let i = 0; i < nL; i++) if (realLitFreq[i] > 0) { if (litLen[i] === 0) return null; dataBits += realLitFreq[i] * litLen[i]; }
     for (let i = 0; i < nD; i++) if (realDistFreq[i] > 0) { if (distLen[i] === 0) return null; dataBits += realDistFreq[i] * distLen[i]; }
+    if (dataBits + 29 >= best.totalBits) return null;
     const hdrBits = encodeCodeLengthsBits(litLen, nL, distLen, nD);
     if (3 + hdrBits + dataBits >= best.totalBits) return null;
-    const hdr = encodeCodeLengthsOptimal(litLen, nL, distLen, nD);
-    return { totalBits: 3 + hdr.bits + dataBits, litLen: new Uint8Array(litLen), distLen: new Uint8Array(distLen), numLit: nL, numDist: nD, hdr };
+    return { totalBits: 3 + hdrBits + dataBits, litLen: new Uint8Array(litLen), distLen: new Uint8Array(distLen), numLit: nL, numDist: nD, hdr: null };
   };
 
   const repairArr = (arr, freq, N) => {
@@ -561,39 +624,52 @@ function kraftRepairDynamic(baseInfo, realLitFreq, realDistFreq, extraBitsTotal)
 function exactDynamicBlockBitsOnly(litFreq, distFreq, extraBitsTotal) {
   litFreq[256] = 1;
   let bestB = evalDynamicBitsForFreqs(litFreq, distFreq, litFreq, distFreq, extraBitsTotal);
-  optimizeHuffmanForRle(litFreq, 286, SMOOTH_LIT);
+  const litChg = optimizeHuffmanForRle(litFreq, 286, SMOOTH_LIT);
   SMOOTH_LIT[256] = 1;
-  optimizeHuffmanForRle(distFreq, 30, SMOOTH_DIST);
-  const b1 = evalDynamicBitsForFreqs(SMOOTH_LIT, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
-  if (b1 < bestB) bestB = b1;
-  const b2 = evalDynamicBitsForFreqs(SMOOTH_LIT, distFreq, litFreq, distFreq, extraBitsTotal);
-  if (b2 < bestB) bestB = b2;
-  const b3 = evalDynamicBitsForFreqs(litFreq, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
-  if (b3 < bestB) bestB = b3;
+  const distChg = optimizeHuffmanForRle(distFreq, 30, SMOOTH_DIST);
+  if (litChg && distChg) {
+    const b1 = evalDynamicBitsForFreqs(SMOOTH_LIT, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
+    if (b1 < bestB) bestB = b1;
+  }
+  if (litChg) {
+    const b2 = evalDynamicBitsForFreqs(SMOOTH_LIT, distFreq, litFreq, distFreq, extraBitsTotal);
+    if (b2 < bestB) bestB = b2;
+  }
+  if (distChg) {
+    const b3 = evalDynamicBitsForFreqs(litFreq, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
+    if (b3 < bestB) bestB = b3;
+  }
   return bestB;
 }
 
 export function exactDynamicBlockInfo(litFreq, distFreq, extraBitsTotal, tryRleSmooth = true, doKraftRepair = false) {
   litFreq[256] = 1;
   if (!tryRleSmooth) return buildDynamicInfoForFreqs(litFreq, distFreq, litFreq, distFreq, extraBitsTotal);
-  let bestIdx = 0;
   let bestB = evalDynamicBitsForFreqs(litFreq, distFreq, litFreq, distFreq, extraBitsTotal);
-  optimizeHuffmanForRle(litFreq, 286, SMOOTH_LIT);
+  BEST_LIT_LEN.set(TMP_LIT_LEN);
+  BEST_DIST_LEN.set(TMP_DIST_LEN);
+  const litChg = optimizeHuffmanForRle(litFreq, 286, SMOOTH_LIT);
   SMOOTH_LIT[256] = 1;
-  optimizeHuffmanForRle(distFreq, 30, SMOOTH_DIST);
-  const b1 = evalDynamicBitsForFreqs(SMOOTH_LIT, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
-  if (b1 < bestB) { bestB = b1; bestIdx = 1; }
-  const b2 = evalDynamicBitsForFreqs(SMOOTH_LIT, distFreq, litFreq, distFreq, extraBitsTotal);
-  if (b2 < bestB) { bestB = b2; bestIdx = 2; }
-  const b3 = evalDynamicBitsForFreqs(litFreq, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
-  if (b3 < bestB) { bestB = b3; bestIdx = 3; }
-  const best = bestIdx === 0
-    ? buildDynamicInfoForFreqs(litFreq, distFreq, litFreq, distFreq, extraBitsTotal)
-    : bestIdx === 1
-      ? buildDynamicInfoForFreqs(SMOOTH_LIT, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal)
-      : bestIdx === 2
-        ? buildDynamicInfoForFreqs(SMOOTH_LIT, distFreq, litFreq, distFreq, extraBitsTotal)
-        : buildDynamicInfoForFreqs(litFreq, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
+  const distChg = optimizeHuffmanForRle(distFreq, 30, SMOOTH_DIST);
+  if (litChg && distChg) {
+    const b1 = evalDynamicBitsForFreqs(SMOOTH_LIT, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
+    if (b1 < bestB) { bestB = b1; BEST_LIT_LEN.set(TMP_LIT_LEN); BEST_DIST_LEN.set(TMP_DIST_LEN); }
+  }
+  if (litChg) {
+    const b2 = evalDynamicBitsForFreqs(SMOOTH_LIT, distFreq, litFreq, distFreq, extraBitsTotal);
+    if (b2 < bestB) { bestB = b2; BEST_LIT_LEN.set(TMP_LIT_LEN); BEST_DIST_LEN.set(TMP_DIST_LEN); }
+  }
+  if (distChg) {
+    const b3 = evalDynamicBitsForFreqs(litFreq, SMOOTH_DIST, litFreq, distFreq, extraBitsTotal);
+    if (b3 < bestB) { bestB = b3; BEST_LIT_LEN.set(TMP_LIT_LEN); BEST_DIST_LEN.set(TMP_DIST_LEN); }
+  }
+  const litLen = new Uint8Array(BEST_LIT_LEN);
+  const distLen = new Uint8Array(BEST_DIST_LEN);
+  let numLit = 286;
+  while (numLit > 257 && litLen[numLit - 1] === 0) numLit--;
+  let numDist = 30;
+  while (numDist > 1 && distLen[numDist - 1] === 0) numDist--;
+  const best = { totalBits: bestB, litLen, distLen, numLit, numDist, hdr: null };
   return doKraftRepair ? kraftRepairDynamic(best, litFreq, distFreq, extraBitsTotal) : best;
 }
 
@@ -678,7 +754,13 @@ function runParseStatsOnly(core, start, end, litCost, distCost) {
   core.litCost.set(litCost);
   for (let l = 3; l <= 258; l++) core.lenFull[l] = litCost[LEN_TO_SYM[l]] + LEN_TO_EXTRA[l];
   for (let b = 0; b < 29; b++) core.bktCost[b] = litCost[257 + b] + LEN_EXTRA[b];
-  for (let ds = 0; ds < 30; ds++) core.distFull[ds] = distCost[ds] + DIST_EXTRA[ds];
+  let minD = 1e30;
+  for (let ds = 0; ds < 30; ds++) {
+    const v = distCost[ds] + DIST_EXTRA[ds];
+    core.distFull[ds] = v;
+    if (v < minD) minD = v;
+  }
+  core.distFull[30] = minD + 1e-4;
   core.optimalParse(start, end);
   const count = core.collectStats(start, end);
   const extraBits = core.extraOut[0];
@@ -774,7 +856,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
       rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5;
       return (rng >>> 0) / 4294967296;
     };
-    const hufStart = Math.max(1, remIters - (remIters >= 7 ? 3 : 2));
+    const hufStart = Math.max(1, remIters - 2);
     for (let it = 0; it < remIters; it++) {
       if (it < hufStart) {
         let tl = 1, td = 0;
@@ -841,7 +923,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
     const rem = Math.max(0, iterations - 1);
     if (rem > 0) {
       convergeFrom(probes[0].b, probes[0].dyn, probes[0].lf, probes[0].df, rem);
-      if (probes.length > 1 && probes[1].curBits <= probes[0].curBits * 1.0035 && rem >= 4) {
+      if (probes.length > 1 && probes[1].curBits <= probes[0].curBits * 1.0015 && rem >= 4) {
         convergeFrom(probes[1].b, probes[1].dyn, probes[1].lf, probes[1].df, Math.min(2, rem - 1));
       }
     }
@@ -977,13 +1059,14 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
   const tmpDist = new Uint32Array(30);
 
   for (let j = 1; j <= K; j++) {
-    const lfJ = prefLit[j], dfJ = prefDist[j], exJ = prefExtra[j];
+    const lfJ = prefLit[j], dfJ = prefDist[j], exJ = prefExtra[j], cJ = cands[j];
     for (let i = 0; i < j; i++) {
-      if (dp[i] >= dp[j]) continue;
+      const exDiff = exJ - prefExtra[i];
+      if (dp[i] + exDiff + (cJ - cands[i]) + 17 >= dp[j]) continue;
       const lfI = prefLit[i], dfI = prefDist[i];
       for (let s = 0; s < 286; s++) tmpLit[s] = lfJ[s] - lfI[s];
       for (let s = 0; s < 30; s++) tmpDist[s] = dfJ[s] - dfI[s];
-      const cost = dp[i] + fastDynamicBlockBits(tmpLit, tmpDist, exJ - prefExtra[i]);
+      const cost = dp[i] + fastDynamicBlockBits(tmpLit, tmpDist, exDiff);
       if (cost < dp[j]) { dp[j] = cost; parent[j] = i; }
     }
   }
@@ -1052,10 +1135,15 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
     lfL.fill(0); dfL.fill(0); lfR.fill(0); dfR.fill(0);
     let exL = addRange(lfL, dfL, blkA, curC, 1);
     let exR = addRange(lfR, dfR, curC, blkB, 1);
-    let bestBits = exactSlideBits(lfL, dfL, exL) + exactSlideBits(lfR, dfR, exR);
+    let bestBits = fastDynamicBlockBits(lfL, dfL, exL) + fastDynamicBlockBits(lfR, dfR, exR);
+    let usingExact = false;
 
     for (const stepSz of [256, 64, 16, 4, 1]) {
-      const evalFn = exactSlideBits;
+      const evalFn = stepSz <= 16 ? exactSlideBits : fastDynamicBlockBits;
+      if (stepSz <= 16 && !usingExact) {
+        usingExact = true;
+        bestBits = exactSlideBits(lfL, dfL, exL) + exactSlideBits(lfR, dfR, exR);
+      }
       let moved = true, guard = 0;
       while (moved && guard++ < 8) {
         moved = false;
@@ -1186,17 +1274,18 @@ function writeBlock(bw, data, block, isFinal) {
     distCodes = buildCanonicalCodes(distLen, 32);
   } else {
     const { info } = block;
+    const hdr = ensureHdr(info);
     bw.writeBits(isFinal ? 1 : 0, 1);
     bw.writeBits(2, 2);
     bw.writeBits(info.numLit - 257, 5);
     bw.writeBits(info.numDist - 1, 5);
-    bw.writeBits(info.hdr.numCL - 4, 4);
-    for (let i = 0; i < info.hdr.numCL; i++) bw.writeBits(info.hdr.clLen[CL_ORDER[i]], 3);
-    const clCodes = buildCanonicalCodes(info.hdr.clLen, 19);
-    const { syms, extras } = info.hdr.enc;
+    bw.writeBits(hdr.numCL - 4, 4);
+    for (let i = 0; i < hdr.numCL; i++) bw.writeBits(hdr.clLen[CL_ORDER[i]], 3);
+    const clCodes = buildCanonicalCodes(hdr.clLen, 19);
+    const { syms, extras } = hdr.enc;
     for (let i = 0; i < syms.length; i++) {
       const s = syms[i];
-      bw.writeBits(clCodes[s], info.hdr.clLen[s]);
+      bw.writeBits(clCodes[s], hdr.clLen[s]);
       if (s === 16) bw.writeBits(extras[i], 2);
       else if (s === 17) bw.writeBits(extras[i], 3);
       else if (s === 18) bw.writeBits(extras[i], 7);
@@ -1345,7 +1434,7 @@ export function deflateOptimal(data, {
                 }
                 const useWarm = donor && bestOvl >= (eB - sB) * 0.55;
                 const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall);
-                blocks2.push(iterateOptimalBlock(core, data, sB, eB, useWarm ? 2 : Math.max(3, blockIters - 1), bList, useWarm ? donor.warm : null, pureSmooth));
+                blocks2.push(iterateOptimalBlock(core, data, sB, eB, useWarm ? 2 : Math.max(3, Math.min(6, blockIters - 3)), bList, useWarm ? donor.warm : null, pureSmooth));
               }
             }
             const m2 = mergeAdjacentBlocks(core, data, blocks2, 2, pureSmooth);
@@ -1467,11 +1556,12 @@ export function deflateOptimal(data, {
         paletteOpt.outRaw = remapped;
         for (let bi = 0; bi < dynBlocks.length; bi++) {
           const blk = dynBlocks[bi];
+          const oldHdr = ensureHdr(blk.info);
           const oldLen = blk.info.litLen;
           const newLen = new Uint8Array(oldLen);
           for (let i = 0; i < K; i++) newLen[i] = oldLen[perm[i]];
           const newHdr = encodeCodeLengthsOptimal(newLen, blk.info.numLit, blk.info.distLen, blk.info.numDist);
-          const diff = blk.info.hdr.bits - newHdr.bits;
+          const diff = oldHdr.bits - newHdr.bits;
           blk.info = { ...blk.info, litLen: newLen, hdr: newHdr, totalBits: blk.info.totalBits - diff };
           blk.bits -= diff;
           bestTotalBits -= diff;

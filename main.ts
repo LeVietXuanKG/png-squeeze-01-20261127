@@ -24,8 +24,11 @@ function squeeze(rgba, width, height) {
     }
   }
 
-  // Deterministic budget scaling (zero wall-clock reads; targets <= 26s Docker 1-CPU = <= 36s cloud!)
-  const runList = (primary.form.colourType === 3 && cands.length >= 2) ? cands : [primary];
+  // Deterministic budget scaling (zero wall-clock reads; targets <= 27s Docker 1-CPU = <= 37s cloud!)
+  // For palette images, only run a 2nd candidate when it uses a different filter family (since paletteOpt already optimizes slot order!)
+  const runList = (primary.form.colourType === 3 && cands.length >= 2 && cands[1].family.split('/')[1] !== primary.family.split('/')[1])
+    ? cands
+    : [primary];
   for (let ci = 0; ci < runList.length; ci++) {
     const c = runList[ci];
     const isSmall = c.raw.length <= 1200000;
@@ -51,10 +54,10 @@ function squeeze(rgba, width, height) {
       bpp: c.form.bpp,
       filterChoices: c.choices,
       structuralCuts: c.structuralCuts,
-      maxDepthBT4: isSmall ? (ci === 0 ? 80 : 64) : 64,
+      maxDepthBT4: isSmall ? (ci === 0 ? 72 : 56) : 56,
       maxChainHC3: isSmall ? (ci === 0 ? 96 : 48) : (c.form.bpp === 4 ? 20 : 16),
       globalIters: isSmall ? 4 : 3,
-      blockIters: isSmall ? (ci === 0 ? 12 : 9) : 10,
+      blockIters: isSmall ? (ci === 0 ? 11 : 8) : 8,
       twoPassSplit: true,
       paletteOpt,
     });
