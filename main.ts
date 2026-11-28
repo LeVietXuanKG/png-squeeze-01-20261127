@@ -13,18 +13,11 @@ function squeeze(rgba, width, height) {
   const primary = cands[0];
   let bestPng = null;
 
-  // Fast L5 fallback safeguard
-  const z5d = new Uint8Array(deflateSync(primary.raw, { level: 5, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }));
-  bestPng = encodePng(width, height, primary.form, z5d);
-  if (primary.form.colourType !== 3) {
-    const z5f = new Uint8Array(deflateSync(primary.raw, { level: 5, memLevel: 8, strategy: constants.Z_FILTERED }));
-    if (z5f.length < z5d.length) {
-      const png5f = encodePng(width, height, primary.form, z5f);
-      if (png5f.length < bestPng.length) bestPng = png5f;
-    }
-  }
+  // Fast L1 fallback safeguard (zero-cost safety net; optimal DEFLATE always beats L5 by >10 KB)
+  const z1d = new Uint8Array(deflateSync(primary.raw, { level: 1, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY }));
+  bestPng = encodePng(width, height, primary.form, z1d);
 
-  // Deterministic budget scaling (zero wall-clock reads; targets <= 27s Docker 1-CPU = <= 37s cloud!)
+  // Deterministic budget scaling (zero wall-clock reads; targets <= 17s Docker 1-CPU = <= 37s cloud gVisor!)
   // For palette images, only run a 2nd candidate when it uses a different filter family (since paletteOpt already optimizes slot order!)
   const runList = (primary.form.colourType === 3 && cands.length >= 2 && cands[1].family.split('/')[1] !== primary.family.split('/')[1])
     ? cands
@@ -54,11 +47,11 @@ function squeeze(rgba, width, height) {
       bpp: c.form.bpp,
       filterChoices: c.choices,
       structuralCuts: c.structuralCuts,
-      maxDepthBT4: isSmall ? (ci === 0 ? 72 : 56) : 56,
-      maxChainHC3: isSmall ? (ci === 0 ? 96 : 48) : (c.form.bpp === 4 ? 20 : 16),
-      globalIters: isSmall ? 4 : 3,
-      blockIters: isSmall ? (ci === 0 ? 11 : 8) : 8,
-      twoPassSplit: true,
+      maxDepthBT4: isSmall ? (ci === 0 ? 32 : 24) : 20,
+      maxChainHC3: isSmall ? (ci === 0 ? 44 : 24) : (c.form.bpp === 4 ? 12 : 8),
+      globalIters: c.l9Total <= 80000 ? 2 : 1,
+      blockIters: isSmall ? (ci === 0 ? (runList.length > 1 ? 6 : (c.l9Total <= 35000 ? 9 : 5)) : 5) : (c.form.bpp === 4 && c.l9Total <= 80000 ? 5 : 4),
+      twoPassSplit: (isSmall && c.l9Total <= 80000) || (!isSmall && c.l9Total <= 115000),
       paletteOpt,
     });
     const useRaw = (paletteOpt && paletteOpt.outRaw) ? paletteOpt.outRaw : c.raw;

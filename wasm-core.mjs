@@ -160,6 +160,8 @@ class FnBuilder {
   geS() { return this.op(0x4e); }
   flt() { return this.op(0x5d); }
   fle() { return this.op(0x5f); }
+  fge() { return this.op(0x60); }
+  ctz() { return this.op(0x68); }
   add() { return this.op(0x6a); }
   sub() { return this.op(0x6b); }
   mul() { return this.op(0x6c); }
@@ -170,6 +172,9 @@ class FnBuilder {
   shl() { return this.op(0x74); }
   shrU() { return this.op(0x76); }
   fadd() { return this.op(0x92); }
+  fsub() { return this.op(0x93); }
+  fmin() { return this.op(0x96); }
+  fmax() { return this.op(0x97); }
 
   encodeBody() {
     const groups = [];
@@ -197,6 +202,7 @@ function compileWasmModule() {
   const b0 = f0.addLocal(I32);
   const b1 = f0.addLocal(I32);
   const b2 = f0.addLocal(I32);
+  const b012 = f0.addLocal(I32);
   const h3 = f0.addLocal(I32);
   const h4 = f0.addLocal(I32);
   const topLen = f0.addLocal(I32);
@@ -269,7 +275,7 @@ function compileWasmModule() {
     });
   };
 
-  // Precompute bppSym, bppBit, packBpp, and keepSymMask (always keep dist<=8 AND all 2D row-stride buckets!)
+  // Precompute bppSym, bppBit, packBpp, and keepSymMask (d=1, d=bpp, dist<=8, plus primary 2D row-stride buckets!)
   f0.get(bpp).loadU8(OFF_DIST_TO_SYM).set(bppSym);
   f0.i32c(1).get(bppSym).shl().set(bppBit);
   f0.get(bppSym).i32c(25).shl().get(bpp).i32c(9).shl().or().i32c(258).or().set(packBpp);
@@ -423,9 +429,10 @@ function compileWasmModule() {
     );
     f0.get(maxL).i32c(4).sub().set(maxL4);
 
-    f0.get(i).loadU8(OFF_DATA).set(b0);
-    f0.get(i).i32c(1).add().loadU8(OFF_DATA).set(b1);
-    f0.get(i).i32c(2).add().loadU8(OFF_DATA).set(b2);
+    f0.get(i).loadI32U(OFF_DATA).i32c(0x00ffffff).and().tee(b012);
+    f0.i32c(255).and().set(b0);
+    f0.get(b012).i32c(8).shrU().i32c(255).and().set(b1);
+    f0.get(b012).i32c(16).shrU().set(b2);
     f0.get(b0).i32c(31).mul().get(b1).add().i32c(31).mul().get(b2).add().i32c(65535).and().set(h3);
 
     f0.get(i).i32c(32768).sub().tee(minPos).i32c(0).ltS().if_(() => {
@@ -435,38 +442,34 @@ function compileWasmModule() {
     f0.i32c(2).set(topLen);
     f0.i32c(0).set(usedMask);
 
-    // 3a. 2D stride probes
+    // 3a. 2D stride probes (single i32 3-byte prefix test!)
     f0.i32c(0).set(j);
     f0.block(() => f0.loop(() => {
       f0.get(j).get(numStrides).geS().brIf(1);
       f0.get(j).i32c(2).shl().loadI32(OFF_STRIDES).set(dist);
       f0.get(dist).get(i).gtS().brIf(1);
       f0.get(i).get(dist).sub().set(cur);
-      f0.get(cur).loadU8(OFF_DATA).get(b0).eq().if_(() => {
-        f0.get(cur).i32c(1).add().loadU8(OFF_DATA).get(b1).eq().if_(() => {
-          f0.get(cur).i32c(2).add().loadU8(OFF_DATA).get(b2).eq().if_(() => {
-            f0.get(dist).i32c(1).eq().if_(
+      f0.get(cur).loadI32U(OFF_DATA).get(b012).xor().i32c(0x00ffffff).and().eqz().if_(() => {
+        f0.get(dist).i32c(1).eq().if_(
+          () => {
+            f0.get(rCur).set(l);
+            f0.get(l).get(maxL).gtS().if_(() => { f0.get(maxL).set(l); });
+          },
+          () => {
+            f0.get(dist).get(bpp).eq()
+              .get(cur).i32c(2).shl().loadI32(OFF_RLEBPP).get(rBpp).get(bpp).add().eq().and().if_(
               () => {
-                f0.get(rCur).set(l);
+                f0.get(rBpp).set(l);
                 f0.get(l).get(maxL).gtS().if_(() => { f0.get(maxL).set(l); });
               },
               () => {
-                f0.get(dist).get(bpp).eq()
-                  .get(cur).i32c(2).shl().loadI32(OFF_RLEBPP).get(rBpp).get(bpp).add().eq().and().if_(
-                  () => {
-                    f0.get(rBpp).set(l);
-                    f0.get(l).get(maxL).gtS().if_(() => { f0.get(maxL).set(l); });
-                  },
-                  () => {
-                    f0.i32c(3).set(l);
-                    emitExtendMatch();
-                  }
-                );
+                f0.i32c(3).set(l);
+                emitExtendMatch();
               }
             );
-            emitRecordMatch();
-          });
-        });
+          }
+        );
+        emitRecordMatch();
       });
       // After probing d=1 (j=0 for bpp=1) and d=bpp (j=1 for bpp>1), if either hit maxL (258), no larger stride can beat ex=0!
       f0.get(j).get(bpp).i32c(1).gtS().eq().get(topLen).get(maxL).eq().and().brIf(1);
@@ -581,17 +584,13 @@ function compileWasmModule() {
         f0.get(cur).get(minPos).ltS().brIf(1);
         f0.get(steps).i32c(0).leS().brIf(1);
         f0.get(steps).i32c(1).sub().set(steps);
-        f0.get(cur).loadU8(OFF_DATA).get(b0).eq().if_(() => {
-          f0.get(cur).i32c(1).add().loadU8(OFF_DATA).get(b1).eq().if_(() => {
-            f0.get(cur).i32c(2).add().loadU8(OFF_DATA).get(b2).eq().if_(() => {
-              f0.get(i).get(cur).sub().set(dist);
-              f0.i32c(3).set(l);
-              emitExtendMatch();
-              emitRecordMatch();
-              f0.get(l).get(maxL).eq().if_(() => {
-                f0.get(dist).i32c(4).leS().brIf(5);
-              });
-            });
+        f0.get(cur).loadI32U(OFF_DATA).get(b012).xor().i32c(0x00ffffff).and().eqz().if_(() => {
+          f0.get(i).get(cur).sub().set(dist);
+          f0.i32c(3).set(l);
+          emitExtendMatch();
+          emitRecordMatch();
+          f0.get(l).get(maxL).eq().if_(() => {
+            f0.get(dist).i32c(4).leS().brIf(3);
           });
         });
         f0.get(cur).i32c(65535).and().i32c(2).shl().loadI32(OFF_PREV3).set(cur);
@@ -723,63 +722,60 @@ function compileWasmModule() {
       });
     });
 
-    // 3d. Emit active distance buckets sorted by length DESCENDING (with lossless ex-6 dominance filter!)
+    // 3d. Emit active distance buckets via i32.ctz bit-scan, sorted by length DESCENDING (lossless ex-6 filter!)
     f0.get(usedMask).i32c(0).ne().get(mPtr).i32c(30).add().i32c(MAX_MPACK).ltS().and().if_(() => {
       f0.get(mPtr).set(e0); // start of this position's MPACK slice
       f0.i32c(-1).set(lastEx);
       f0.i32c(0).set(curExMax);
-      f0.i32c(0).set(ds);
+      f0.get(usedMask).set(bitK);
       f0.block(() => f0.loop(() => {
-        f0.get(ds).i32c(30).geS().brIf(1);
+        f0.get(bitK).eqz().brIf(1);
+        f0.get(bitK).ctz().set(ds);
+        f0.get(bitK).get(bitK).i32c(1).sub().and().set(bitK);
         f0.get(ds).loadU8(OFF_DIST_TO_EX).set(ex);
         f0.block(() => f0.loop(() => {
           f0.get(lastEx).get(ex).geS().brIf(1);
           f0.get(lastEx).i32c(1).add().tee(lastEx).i32c(2).shl().get(curExMax).storeI32(OFF_EX_MAX);
           f0.br(0);
         }));
-        f0.get(usedMask).i32c(1).get(ds).shl().and().if_(() => {
-          f0.get(ds).i32c(2).shl().loadI32(OFF_BKT_MLEN).set(l);
-          // Keep bucket iff: (1) strict Pareto frontier, OR (2) stride/small bucket (keepSymMask),
-          // OR (3) ex < 6, OR (4) l > OFF_EX_MAX[ex - 6]! Preserves 6-bit distance inversions!
-          f0.i32c(0).set(k);
-          f0.get(l).get(curExMax).gtS().if_(() => {
-            f0.i32c(1).set(k);
-            f0.get(l).set(curExMax);
-            f0.get(ex).i32c(2).shl().get(l).storeI32(OFF_EX_MAX);
-          });
-          f0.get(k).eqz().if_(() => {
-            f0.get(keepSymMask).i32c(1).get(ds).shl().and().i32c(0).ne().if_(
-              () => { f0.i32c(1).set(k); },
-              () => {
-                f0.get(ex).i32c(6).ltS().if_(
-                  () => { f0.i32c(1).set(k); },
-                  () => {
-                    f0.get(l).get(ex).i32c(6).sub().i32c(2).shl().loadI32(OFF_EX_MAX).gtS().if_(() => {
-                      f0.i32c(1).set(k);
-                    });
-                  }
-                );
-              }
-            );
-          });
-          f0.get(k).if_(() => {
-            f0.get(ds).i32c(25).shl()
-              .get(ds).i32c(2).shl().loadI32(OFF_BKT_MDIST).i32c(9).shl().or()
-              .get(l).or().set(pk0);
-            // Insertion sort into OFF_MPACK[e0 .. mPtr] by length DESCENDING (stable on equal len -> smaller ds first!)
-            f0.get(mPtr).set(j);
-            f0.block(() => f0.loop(() => {
-              f0.get(j).get(e0).leS().brIf(1);
-              f0.get(j).i32c(1).sub().i32c(2).shl().loadI32(OFF_MPACK).tee(posSlot).i32c(511).and().get(l).geS().brIf(1);
-              f0.get(j).i32c(2).shl().get(posSlot).storeI32(OFF_MPACK);
-              f0.get(j).i32c(1).sub().set(j);
-              f0.br(0);
-            }));
-            f0.get(j).i32c(2).shl().get(pk0).storeI32(OFF_MPACK);
-            f0.get(mPtr).i32c(1).add().set(mPtr);
-          });
+        f0.get(ds).i32c(2).shl().loadI32(OFF_BKT_MLEN).set(l);
+        f0.i32c(0).set(k);
+        f0.get(l).get(curExMax).gtS().if_(() => {
+          f0.i32c(1).set(k);
+          f0.get(l).set(curExMax);
+          f0.get(ex).i32c(2).shl().get(l).storeI32(OFF_EX_MAX);
         });
-        f0.get(ds).i32c(1).add().set(ds);
+        f0.get(k).eqz().if_(() => {
+          f0.get(keepSymMask).i32c(1).get(ds).shl().and().i32c(0).ne().if_(
+            () => { f0.i32c(1).set(k); },
+            () => {
+              f0.get(ex).i32c(6).ltS().if_(
+                () => { f0.i32c(1).set(k); },
+                () => {
+                  f0.get(l).get(ex).i32c(6).sub().i32c(2).shl().loadI32(OFF_EX_MAX).gtS().if_(() => {
+                    f0.i32c(1).set(k);
+                  });
+                }
+              );
+            }
+          );
+        });
+        f0.get(k).if_(() => {
+          f0.get(ds).i32c(25).shl()
+            .get(ds).i32c(2).shl().loadI32(OFF_BKT_MDIST).i32c(9).shl().or()
+            .get(l).or().set(pk0);
+          // Insertion sort into OFF_MPACK[e0 .. mPtr] by length DESCENDING (stable on equal len -> smaller ds first!)
+          f0.get(mPtr).set(j);
+          f0.block(() => f0.loop(() => {
+            f0.get(j).get(e0).leS().brIf(1);
+            f0.get(j).i32c(1).sub().i32c(2).shl().loadI32(OFF_MPACK).tee(posSlot).i32c(511).and().get(l).geS().brIf(1);
+            f0.get(j).i32c(2).shl().get(posSlot).storeI32(OFF_MPACK);
+            f0.get(j).i32c(1).sub().set(j);
+            f0.br(0);
+          }));
+          f0.get(j).i32c(2).shl().get(pk0).storeI32(OFF_MPACK);
+          f0.get(mPtr).i32c(1).add().set(mPtr);
+        });
         f0.br(0);
       }));
     });
@@ -877,7 +873,7 @@ function compileWasmModule() {
     f1.get(pos).i32c(1).add().i32c(2).shl().loadI32(OFF_MOFF).set(mEnd);
     f1.get(mEnd).get(mStart).sub().set(mCnt);
 
-    // 258-streak O(1) fast path (handles 1 or 2 len=258 entries, automatically picking cheaper of d=1 vs d=bpp!)
+    // 258-streak O(1) fast path (exact: requires pRem >= 516 & pos+258 identical mPack so border-bridging rowLen matches stay exact!)
     f1.get(mCnt).i32c(1).geS().get(mCnt).i32c(2).leS().and().get(pRem).i32c(516).geS().and().if_(() => {
       f1.get(mStart).i32c(2).shl().loadI32(OFF_MPACK).tee(pk).i32c(511).and().i32c(258).eq().if_(() => {
         f1.get(pos).i32c(258).add().i32c(2).shl().loadI32(OFF_MOFF).set(mi);
@@ -1061,7 +1057,7 @@ function compileWasmModule() {
       f1.br(0);
     }));
 
-    // Generalized 258-streak fast path for ANY mCnt (handles 2D rowLen/2*rowLen repeated-row streaks; saves ~12s!)
+    // Generalized 258-streak fast path for ANY mCnt (keep pRem >= 516 + pos+258 when dCost > minGlobalDC so cheaper d=1/bpp switches stay exact!)
     f1.get(fCnt).i32c(1).eq().get(pRem).i32c(516).geS().and().if_(() => {
       f1.i32c(0).loadI32(OFF_FRONT_LEN).i32c(258).eq().if_(() => {
         f1.get(pos).i32c(258).add().i32c(2).shl().loadI32(OFF_MOFF).set(mi);

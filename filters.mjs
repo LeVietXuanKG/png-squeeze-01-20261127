@@ -210,8 +210,6 @@ export function formsOf(rgba, width, height) {
       const e0 = byCount.find((c) => c.word === edgeW);
       if (e0) {
         addPlte([e0, ...byCount.filter((c) => c.word !== edgeW)], 'plte-edge0');
-        const restLum = byCount.filter((c) => c.word !== edgeW).sort((x, y) => lum(x) - lum(y) || x.word - y.word);
-        addPlte([e0, ...restLum], 'plte-e0lum');
       }
     }
     addPlte(byCount, 'plte-count');
@@ -430,7 +428,7 @@ function viterbiBandMultiPenalty(all, height, rowLen, bandCuts, penalties, level
       const dict = all[t].subarray(ps, pe);
       const sz0 = scoreBandOneStrat(sub, dict, level, false);
       let sz = sz0, wf = 0;
-      if (useFiltered) {
+      if (useFiltered && t > 0) {
         const sz1 = scoreBandOneStrat(sub, dict, level, true);
         if (sz1 < sz) { sz = sz1; wf = 1; }
       }
@@ -653,18 +651,19 @@ function snapTransitionsWide(all, baseChoices, height, rowLen, useFiltOnly = fal
   for (let y = 1; y < height; y++) if (choices[y] !== choices[y - 1]) trans.push(y);
   if (trans.length === 0 || trans.length > 72) return { choices, raw };
 
+  const effSnapLvl = trans.length > 20 ? Math.min(snapLevel, 4) : snapLevel;
   for (let idx = 0; idx < trans.length; idx++) {
     const ty = trans[idx];
     const fL = choices[ty - 1];
     const fR = choices[ty];
     const prevT = idx > 0 ? trans[idx - 1] : 0;
     const nextT = idx + 1 < trans.length ? trans[idx + 1] : height;
-    const lo = Math.max(prevT + 1, ty - 10);
-    const hi = Math.min(nextT - 1, ty + 10);
+    const lo = Math.max(prevT + 1, ty - 6);
+    const hi = Math.min(nextT - 1, ty + 6);
     if (lo >= hi) continue;
 
-    const winStart = Math.max(0, lo - 4);
-    const winEnd = Math.min(height, hi + 6);
+    const winStart = Math.max(0, lo - 3);
+    const winEnd = Math.min(height, hi + 4);
     const wBytes = (winEnd - winStart) * rowLen;
     const dictStart = Math.max(0, winStart * rowLen - 32768);
     const dict = winStart > 0 ? raw.subarray(dictStart, winStart * rowLen) : undefined;
@@ -675,7 +674,7 @@ function snapTransitionsWide(all, baseChoices, height, rowLen, useFiltOnly = fal
         const ft = y < cutY ? fL : fR;
         tmp.set(all[ft].subarray(y * rowLen, (y + 1) * rowLen), (y - winStart) * rowLen);
       }
-      return scoreBandOneStrat(tmp, dict, snapLevel, useFiltOnly);
+      return scoreBandOneStrat(tmp, dict, effSnapLvl, useFiltOnly);
     };
 
     let bestY = ty;
@@ -685,8 +684,8 @@ function snapTransitionsWide(all, baseChoices, height, rowLen, useFiltOnly = fal
       const sz = evalCut(c);
       if (sz < bestSz) { bestSz = sz; bestY = c; }
     }
-    const fineLo = Math.max(lo, bestY - 2);
-    const fineHi = Math.min(hi, bestY + 2);
+    const fineLo = Math.max(lo, bestY - 1);
+    const fineHi = Math.min(hi, bestY + 1);
     for (let c = fineLo; c <= fineHi; c++) {
       if (c === bestY) continue;
       const sz = evalCut(c);
@@ -825,11 +824,11 @@ export function screenCandidates(rgba, width, height, topK = 1) {
         const sel4 = smartSelectiveUp(ch, isZeroUp, rowTrans, 4);
         evalCandidate('fix0+selUp4', assembleRows(all, sel4, height, rowLen), sel4, 'sel-up', true);
         const sel3 = smartSelectiveUp(ch, isZeroUp, rowTrans, 3);
-        evalCandidate('fix0+selUp3', assembleRows(all, sel3, height, rowLen), sel3, 'sel-up', true);
+        evalCandidate('fix0+selUp3', assembleRows(all, sel3, height, rowLen), sel3, 'sel-up', fi === 0);
         const sel1 = smartSelectiveUp(ch, isZeroUp, rowTrans, 1);
-        evalCandidate('fix0+selUp1', assembleRows(all, sel1, height, rowLen), sel1, 'sel-up', true);
+        evalCandidate('fix0+selUp1', assembleRows(all, sel1, height, rowLen), sel1, 'sel-up', fi === 0);
         const up1 = smartExactUp(ch, isZeroUp, 1);
-        evalCandidate('fix0+up1', assembleRows(all, up1, height, rowLen), up1, 'fixed-up', fi < 2);
+        evalCandidate('fix0+up1', assembleRows(all, up1, height, rowLen), up1, 'fixed-up', false);
       }
     }
 
@@ -947,7 +946,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       }
       if (az && rt >= 4) { chUp[y] = 2; flipped++; }
     }
-    if (flipped > 0) {
+    if (flipped >= 4) {
       const rawUp = assembleRows(all0, chUp, height, rl0);
       const { score, monoL6, filtBetter } = multiBlockL6Score(rawUp, chUp, height, rl0, best0.overhead, false, best0.form.bpp, best0.useFilt);
       if (monoL6 < best0.monoL9 - 24) {
