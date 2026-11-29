@@ -484,7 +484,7 @@ function kraftRepairDynamic(baseInfo, realLitFreq, realDistFreq, extraBitsTotal)
   };
 
   const repairArr = (arr, freq, N) => {
-    const maxP = best.totalBits > 250000 ? 1 : 3;
+    const maxP = best.totalBits > 120000 ? 1 : 2;
     for (let pass = 0; pass < maxP; pass++) {
       let improved = false;
       // 1. 0-Hole Bridge (1-to-2 split & 2-to-3 split): bridge unused 0 between identical non-zero runs!
@@ -750,10 +750,13 @@ function loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3, exLimit
   const addD = (d) => { if (d >= 1 && d <= 32768 && strideDists.length < 32 && !strideDists.includes(d)) strideDists.push(d); };
   addD(1);
   if (bpp > 1) {
-    addD(bpp); addD(bpp * 2);
-    const maxR = Math.min(8, Math.floor(32768 / rowLen));
+    addD(bpp);
+    const maxR = Math.min(2, Math.floor(32768 / rowLen));
     for (let r = 1; r <= maxR; r++) addD(rowLen * r);
-    addD(rowLen - bpp); addD(rowLen + bpp);
+  } else if (maxDepthBT4 <= 24) {
+    const maxR = Math.min(4, Math.floor(32768 / rowLen));
+    for (let r = 1; r <= maxR; r++) addD(rowLen * r);
+    addD(rowLen - 1); addD(rowLen + 1);
   } else {
     const maxR = Math.min(25, Math.floor(32768 / rowLen));
     for (let r = 1; r <= Math.min(8, maxR); r++) addD(rowLen * r);
@@ -1129,7 +1132,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
         fastRow[i] = fc;
         if (fc < minFast) minFast = fc;
       }
-      const cutoff = minFast + 120;
+      const cutoff = minFast + 48;
       for (let i = 0; i < j; i++) {
         if (fastRow[i] > cutoff) continue;
         const exDiff = exJ - prefExtra[i];
@@ -1211,7 +1214,7 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
     const fix = fixedBlockBits(lf, df, ex);
     return dyn < fix ? dyn : fix;
   };
-  const slidePasses = m <= 80000 ? 2 : 1;
+  const slidePasses = m <= 25000 ? 2 : 1;
   for (let sp = 0; sp < slidePasses; sp++) {
     let anyMoved = false;
     for (let bi = 1; bi < tokSplits.length - 1; bi++) {
@@ -1225,8 +1228,8 @@ function findOptimalBlockSplits(data, tokens, rowLen, filterChoices, extraByteCu
       let bestBits = fastDynamicBlockBits(lfL, dfL, exL) + fastDynamicBlockBits(lfR, dfR, exR);
       let usingExact = false;
 
-      const slideSteps = m > 120000 ? [1024, 256, 64, 16, 4] : [256, 64, 16, 4, 1];
-      const exactThr = m > 120000 ? 0 : 4;
+      const slideSteps = m > 50000 ? [512, 128, 32, 8] : [256, 64, 16, 4, 1];
+      const exactThr = m > 25000 ? 0 : 4;
       for (const stepSz of slideSteps) {
         const evalFn = stepSz <= exactThr ? exactSlideBits : fastDynamicBlockBits;
         if (stepSz <= exactThr && !usingExact) {
@@ -1450,7 +1453,7 @@ function mergeAdjacentBlocks(core, data, blocks, mergeIters, pureSmooth = false)
   return { blocks, totalBits };
 }
 
-function blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall) {
+function blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall, isPal = false) {
   let onlyFix0 = false, onlyFix4 = false, f4Cnt = 0, rCnt = 0;
   if (filterChoices) {
     const r0 = Math.floor(sB / rowLen);
@@ -1465,11 +1468,10 @@ function blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall) {
       else f4Cnt++;
     }
   }
-  if (onlyFix4 && eB - sB >= 60000) return [0];
-  if (onlyFix0) return isSmall ? [1, 2] : [1];
-  if (isSmall) return [0, 1, 3];
-  if (eB - sB >= 200000) return f4Cnt * 2 >= rCnt ? [0, 3] : [1, 3];
-  return [1];
+  if (onlyFix4 && eB - sB >= 60000) return [3];
+  if (onlyFix0 || isPal) return [1];
+  if (isSmall) return [1, 3];
+  return [f4Cnt * 2 >= rCnt ? 3 : 1];
 }
 
 export function deflateOptimal(data, {
@@ -1483,6 +1485,7 @@ export function deflateOptimal(data, {
   blockIters = 5,
   twoPassSplit = true,
   paletteOpt = null,
+  isPal = false,
   exLimit = 6,
   splitGrid = 64,
   splitKCap = 96,
@@ -1520,7 +1523,7 @@ export function deflateOptimal(data, {
           }
         }
         const useWarm = passIdx >= 1 && donor && bestOvl >= (eB - sB) * 0.40;
-        const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, compactSmall);
+        const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, compactSmall, isPal);
         const iters = passIdx === 0
           ? blockIters
           : (useWarm ? 1 : Math.max(2, Math.min(3, blockIters - 2)));
@@ -1613,7 +1616,7 @@ export function deflateOptimal(data, {
         blk.info = bestInfo;
         blk.bits = bestInfo.totalBits;
         // 1-pass re-parse ONLY when Kraft repair achieved meaningful gain
-        if (gain >= 8) {
+        if (gain >= 32) {
           for (let s = 0; s < 286; s++) repLitCost[s] = blk.info.litLen[s] > 0 ? blk.info.litLen[s] : 15.5;
           for (let s = 0; s < 30; s++) repDistCost[s] = blk.info.distLen[s] > 0 ? blk.info.distLen[s] : 15.5;
           const { count, extraBits } = runParseStatsOnly(core, blk.start, blk.end, repLitCost, repDistCost);

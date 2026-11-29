@@ -375,6 +375,8 @@ function buildOdb4Candidate(grid, colors, w, h, U, edgeColor, distinctRows, runL
     }
     const posOf = Array.from({ length: U }, () => []);
     for (let p = 0; p < P; p++) if (valid[p]) posOf[tape[p]].push(p);
+    const has4Arr = new Uint8Array(U);
+    for (let c = 0; c < U; c++) if (has4(c)) has4Arr[c] = 1;
 
     const genCache = new Map();
     const lookupGen = (c0, c1, c2, c3, m) => {
@@ -414,16 +416,18 @@ function buildOdb4Candidate(grid, colors, w, h, U, edgeColor, distinctRows, runL
       for (let x = 0; x < w; x++) {
         const s0 = grid[r0 + x];
         const s1 = grid[r1 + x];
-        const s2 = k >= 3 ? grid[r2 + x] : 0;
-        const s3 = k >= 4 ? grid[r3 + x] : 0;
-        if (s0 !== s1 || (k >= 3 && s2 !== s0) || (k >= 4 && s3 !== s0)) {
+        const s2 = k >= 3 ? grid[r2 + x] : s0;
+        const s3 = k >= 4 ? grid[r3 + x] : s0;
+        if (s0 === s1 && s2 === s0 && s3 === s0) {
+          if (has4Arr[s0]) continue;
+        } else {
           let c2 = -1, two = true;
           if (s1 !== s0) c2 = s1;
           if (k >= 3 && s2 !== s0) { if (c2 < 0) c2 = s2; else if (s2 !== c2) two = false; }
           if (k >= 4 && s3 !== s0) { if (c2 < 0) c2 = s3; else if (s3 !== c2) two = false; }
           if (two && c2 >= 0 && (db4ByPair.has(s0 * U + c2) || db4ByPair.has(c2 * U + s0))) db4Cols++;
         }
-        let cur = lookupGen(s0, s1, s2, s3, k);
+        let cur = lookupGen(s0, s1, k >= 3 ? s2 : 0, k >= 4 ? s3 : 0, k);
         if (cur.len === k) continue;
         let j = cur.len;
         while (j < k) {
@@ -657,7 +661,7 @@ function buildOdb4Candidate(grid, colors, w, h, U, edgeColor, distinctRows, runL
     const plte = buildPlteFromTape(tape, P, colors);
     const { raw, choices, rowLen } = encodeRawFromIdx(idxBuf, rowType, w, h);
     const overhead = 12 + plte.length;
-    const est = deflateSync(raw, { level: 8, memLevel: 8 }).length + overhead;
+    const est = deflateSync(raw, { level: 6, memLevel: 8 }).length + overhead;
     if (est < bestScore) {
       bestScore = est;
       bestCand = {
@@ -680,7 +684,7 @@ function buildOdb4Candidate(grid, colors, w, h, U, edgeColor, distinctRows, runL
   return bestCand;
 }
 
-function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
+function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor, odb4Est = 1e18) {
   const rowAllEdge = new Uint8Array(h);
   const rowEqPrev = new Uint8Array(h);
   const rowTr = new Int32Array(h);
@@ -705,22 +709,46 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
   const buildEmPlan = (minL, allowRunPair) => {
     const gramCache = new Map();
     const pairTrCache = new Map();
+    const rowP = new Uint16Array(w);
+    const tmpAll = new Uint32Array(w);
+    const tmpUniq = new Uint32Array(w);
+    let U_HBITS = 12;
+    while ((1 << U_HBITS) < w * 2) U_HBITS++;
+    const U_HSZ = 1 << U_HBITS, U_HMASK = U_HSZ - 1;
+    const uKey = new Uint32Array(U_HSZ);
+    const uSt = new Uint32Array(U_HSZ);
+    let uStamp = 0;
     const getGrams = (y0, y1) => {
       const key = y0 * 16384 + y1;
       let res = gramCache.get(key);
       if (res) return res;
-      res = [];
       const r0 = y0 * w, r1 = y1 * w;
-      for (let x = 0; x + minL <= w; x++) {
-        let allEq = true, h32 = 0;
-        const p0 = grid[r0 + x] * U + grid[r1 + x];
-        for (let j = 0; j < minL; j++) {
-          const pj = grid[r0 + x + j] * U + grid[r1 + x + j];
-          if (pj !== p0) allEq = false;
-          h32 = (Math.imul(h32, 131) + pj) >>> 0;
+      let nAll = 0, nUniq = 0, eqRun = 0;
+      uStamp++;
+      for (let x = 0; x < w; x++) {
+        const pv = grid[r0 + x] * U + grid[r1 + x];
+        rowP[x] = pv;
+        if (x > 0 && pv === rowP[x - 1]) eqRun++;
+        else eqRun = 1;
+        if (x + 1 >= minL && eqRun < minL) {
+          const sx = x + 1 - minL;
+          let h32 = 0;
+          for (let j = 0; j < minL; j++) h32 = (Math.imul(h32, 131) + rowP[sx + j]) >>> 0;
+          tmpAll[nAll++] = h32;
+          let sl = (Math.imul(h32, 2654435761) >>> (32 - U_HBITS)) & U_HMASK;
+          let found = false;
+          while (uSt[sl] === uStamp) {
+            if (uKey[sl] === h32) { found = true; break; }
+            sl = (sl + 1) & U_HMASK;
+          }
+          if (!found) {
+            uSt[sl] = uStamp;
+            uKey[sl] = h32;
+            tmpUniq[nUniq++] = h32;
+          }
         }
-        if (!allEq) res.push(h32);
       }
+      res = { all: tmpAll.slice(0, nAll), uniq: tmpUniq.slice(0, nUniq) };
       gramCache.set(key, res);
       return res;
     };
@@ -754,16 +782,45 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
     const parK = new Int8Array(h + 1);
     const parFrom = new Int32Array(h + 1);
     const parY2 = new Int32Array(h + 1);
-    for (let it = 0; it < 6; it++) {
-      const dict = new Map();
+    const D_HBITS = 18, D_HSZ = 1 << D_HBITS, D_HMASK = D_HSZ - 1;
+    const dKey = new Uint32Array(D_HSZ);
+    const dCnt = new Int32Array(D_HSZ);
+    const dSt = new Uint32Array(D_HSZ);
+    let dStamp = 0;
+    const log2Tbl = new Float64Array(1024);
+    for (let k = 2; k < 1024; k++) log2Tbl[k] = Math.log2(k);
+    const scoreGrams = (arr) => {
+      let bonus = 0;
+      for (let j = 0; j < arr.length; j++) {
+        const h32 = arr[j];
+        let sl = (Math.imul(h32, 2654435761) >>> (32 - D_HBITS)) & D_HMASK;
+        while (dSt[sl] === dStamp) {
+          if (dKey[sl] === h32) {
+            const f = dCnt[sl];
+            if (f >= 2) bonus += f < 1024 ? log2Tbl[f] : Math.log2(f);
+            break;
+          }
+          sl = (sl + 1) & D_HMASK;
+        }
+      }
+      return bonus;
+    };
+    for (let it = 0; it < 4; it++) {
+      dStamp++;
+      let dUsed = 0;
+      const dCap = (D_HSZ * 3) >>> 2;
       for (let i = 0; i < plan.length; i++) {
         const p = plan[i];
         if (p.kind !== 2) continue;
-        const seen = new Set();
-        const rg = getGrams(p.y, p.y2);
-        for (let j = 0; j < rg.length; j++) {
-          const h32 = rg[j];
-          if (!seen.has(h32)) { seen.add(h32); dict.set(h32, (dict.get(h32) || 0) + 1); }
+        const uq = getGrams(p.y, p.y2).uniq;
+        for (let j = 0; j < uq.length; j++) {
+          const h32 = uq[j];
+          let sl = (Math.imul(h32, 2654435761) >>> (32 - D_HBITS)) & D_HMASK;
+          while (dSt[sl] === dStamp) {
+            if (dKey[sl] === h32) { dCnt[sl]++; break; }
+            sl = (sl + 1) & D_HMASK;
+          }
+          if (dSt[sl] !== dStamp && dUsed < dCap) { dSt[sl] = dStamp; dKey[sl] = h32; dCnt[sl] = 1; dUsed++; }
         }
       }
       dp.fill(1e18);
@@ -782,12 +839,7 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
         const cost1 = base + 20 + 0.4 * rowTr[r];
         if (cost1 < dp[r + 1]) { dp[r + 1] = cost1; parK[r + 1] = 1; parFrom[r + 1] = r; }
         if (r + 1 < h && !rowAllEdge[r + 1]) {
-          let bonus = 0;
-          const rg = getGrams(r, r + 1);
-          for (let j = 0; j < rg.length; j++) {
-            const f = dict.get(rg[j]) || 0;
-            if (f >= 2) bonus += Math.log2(f);
-          }
+          const bonus = scoreGrams(getGrams(r, r + 1).all);
           const cost2 = base + 25 + 0.4 * getPTr(r, r + 1) - bw * bonus;
           if (cost2 < dp[r + 2]) { dp[r + 2] = cost2; parK[r + 2] = 2; parFrom[r + 2] = r; parY2[r + 2] = r + 1; }
         }
@@ -795,12 +847,7 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
           const r2 = nextDiff[r];
           if (r2 < h && !rowAllEdge[r2] && r2 - r <= 4) {
             const rEnd = nextDiff[r2];
-            let bonus = 0;
-            const rg = getGrams(r, r2);
-            for (let j = 0; j < rg.length; j++) {
-              const f = dict.get(rg[j]) || 0;
-              if (f >= 2) bonus += Math.log2(f);
-            }
+            const bonus = scoreGrams(getGrams(r, r2).all);
             const costR = base + 29 + 0.4 * getPTr(r, r2) - bw * bonus + 0.1 * (rEnd - r - 2);
             if (costR < dp[rEnd]) { dp[rEnd] = costR; parK[rEnd] = 4; parFrom[rEnd] = r; parY2[rEnd] = r2; }
           }
@@ -819,12 +866,13 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
     return plan;
   };
 
-  const modes = (w * h <= 1600000) ? ['p0', 'p1', 'eq1', 'rp7', 'em4'] : ['p0', 'eq1'];
+  const modes = (w * h <= 1600000) ? ['eq1', 'p0', 'p1', 'rp7', 'em4'] : ['eq1', 'p0'];
   let bestCand = null;
   let bestScore = 1e18;
 
   for (let mi = 0; mi < modes.length; mi++) {
     const mode = modes[mi];
+    if (mi === 1 && odb4Est < bestScore * 0.85) break;
     let rowPlan = [];
     if (mode === 'rp7') {
       rowPlan = buildEmPlan(7, true);
@@ -986,7 +1034,7 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
     const plte = buildPlteFromTape(tape, P, colors);
     const { raw, choices, rowLen } = encodeRawFromIdx(idxBuf, rowType, w, h);
     const overhead = 12 + plte.length;
-    const est = deflateSync(raw, { level: 8, memLevel: 8 }).length + overhead;
+    const est = deflateSync(raw, { level: 6, memLevel: 8 }).length + overhead;
     if (est < bestScore) {
       bestScore = est;
       bestCand = {
@@ -1058,7 +1106,7 @@ export function buildScanlinePaletteCandidates(colours, baseIdx, width, height, 
   const out = [];
   const odb4 = buildOdb4Candidate(grid, sorted, width, height, U, edgeColor, distinctRows, runLen, dTrans, cFreq);
   if (odb4) out.push(odb4);
-  const eul2 = buildEuler2xCandidate(grid, sorted, width, height, U, edgeColor);
+  const eul2 = buildEuler2xCandidate(grid, sorted, width, height, U, edgeColor, odb4 ? odb4.estTotal : 1e18);
   if (eul2) out.push(eul2);
   return out;
 }

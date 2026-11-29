@@ -794,7 +794,7 @@ function buildGreyRampForms(g, width, height) {
     v = v1;
   }
   holes.sort((a, b) => b.len - a.len);
-  if (holes.length > 0) {
+  if (holes.length > 0 && !(uniq.length <= 210 && out.length > 0)) {
     const pal = new Uint8Array(256);
     for (let i = 0; i < 256; i++) pal[i] = i;
     const allocHole = (need) => {
@@ -1493,6 +1493,7 @@ function fastCenteredL6(all, baseChoices, height, rowLen, useFilt = false, rowSu
     return arr;
   })();
   const rad = 3, dictRows = 3;
+  const tmpFull = new Uint8Array((rad * 2 + 1) * rowLen);
   let flips = 0;
   const evalRow = (y) => {
     const curT = ch[y];
@@ -1501,23 +1502,34 @@ function fastCenteredL6(all, baseChoices, height, rowLen, useFilt = false, rowSu
     let f4Nb = 0;
     for (let k = ws; k < we; k++) if (k !== y && ch[k] === 4) f4Nb++;
     const inPhoto = curT === 4 && f4Nb >= 3;
-    if (!nearT && inPhoto && rSum[2][y] > rSum[4][y] * 1.40) return false;
-    if (!nearT && curT === 0 && rSum[2][y] > rSum[0][y] * 1.40 && rSum[4][y] >= rSum[0][y] * 0.95) return false;
+    if (!nearT) {
+      if (inPhoto && rSum[2][y] > rSum[4][y] * 1.12) return false;
+      if (curT === 0 && rSum[2][y] > rSum[0][y] * 1.18 && rSum[4][y] >= rSum[0][y] * 0.95) return false;
+      if (curT === 2 && rSum[0][y] > rSum[2][y] * 1.08 && rSum[4][y] > rSum[2][y] * 1.08) return false;
+      if (curT === 1 || curT === 3) {
+        let minO = rSum[curT][y];
+        for (let t = 0; t < 5; t++) if (t !== curT && rSum[t][y] < minO) minO = rSum[t][y];
+        if (minO > rSum[curT][y] * 0.98) return false;
+      }
+    }
 
     const s = ws * rowLen, e = we * rowLen;
     const dict = ws > 0 ? raw.subarray(Math.max(0, (ws - dictRows) * rowLen), s) : undefined;
-    const tmp = new Uint8Array(e - s);
+    const tmp = tmpFull.subarray(0, e - s);
     tmp.set(raw.subarray(s, e), 0);
     const ro = (y - ws) * rowLen;
-    const baseSz = scoreBandOneStrat(tmp, dict, 5, useFilt);
+    const baseSz = scoreBandOneStrat(tmp, dict, 4, useFilt);
     const minG = inPhoto ? 6 : 1;
 
     const trySet = new Uint8Array(5);
     if (!nearT && inPhoto) {
       trySet[2] = 1;
     } else if (!nearT && curT === 0) {
-      trySet[2] = 1;
+      if (rSum[2][y] <= rSum[0][y] * 1.18) trySet[2] = 1;
       if (rSum[4][y] < rSum[0][y] * 0.95) trySet[4] = 1;
+    } else if (!nearT && curT === 2) {
+      if (rSum[0][y] <= rSum[2][y] * 1.08) trySet[0] = 1;
+      if (rSum[4][y] <= rSum[2][y] * 1.08) trySet[4] = 1;
     } else {
       trySet[0] = 1; trySet[2] = 1; trySet[4] = 1;
       if (y > 0) trySet[ch[y - 1]] = 1;
@@ -1525,7 +1537,7 @@ function fastCenteredL6(all, baseChoices, height, rowLen, useFilt = false, rowSu
       let minS = 1e18, minSt = 0;
       for (let t = 0; t < 5; t++) if (rSum[t][y] < minS) { minS = rSum[t][y]; minSt = t; }
       trySet[minSt] = 1;
-      const lim = Math.min(rSum[curT][y], minS) * 1.15;
+      const lim = Math.min(rSum[curT][y], minS) * 1.12;
       if (rSum[1][y] <= lim) trySet[1] = 1;
       if (rSum[3][y] <= lim) trySet[3] = 1;
     }
@@ -1534,7 +1546,7 @@ function fastCenteredL6(all, baseChoices, height, rowLen, useFilt = false, rowSu
     for (let t = 0; t < 5; t++) {
       if (!trySet[t]) continue;
       tmp.set(all[t].subarray(y * rowLen, (y + 1) * rowLen), ro);
-      const sz = scoreBandOneStrat(tmp, dict, 5, useFilt);
+      const sz = scoreBandOneStrat(tmp, dict, 4, useFilt);
       if (sz < bestSz) { bestSz = sz; bestT = t; }
     }
     if (bestT !== curT && baseSz - bestSz >= minG) {
@@ -1707,7 +1719,7 @@ function fastScreenScore(raw, overhead, useFilt) {
 // accurately scores genuine multi-filter block structures (i002/i003/i006/i007) at matched L6
 // while preventing noisy over-switching on 1-bpp greyscale (i008)!
 function multiBlockL6Score(raw, choices, height, rowLen, overhead, isPalette, bpp, useFilt) {
-  const z0 = deflateSync(raw, { level: 6, memLevel: 8 }).length;
+  const z0 = useFilt ? 1e18 : deflateSync(raw, { level: 6, memLevel: 8 }).length;
   const z1 = useFilt ? deflateSync(raw, { level: 6, memLevel: 8, strategy: constants.Z_FILTERED }).length : 1e18;
   const filtBetter = z1 < z0;
   const mono = Math.min(z0, z1) + overhead;
@@ -1785,13 +1797,28 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       return item;
     };
 
-    // 1. Fixed filters 0..4 + Selective Exact-Up (skips solid-color rows so Filter-0 dist=1 runs stay intact!)
+    // 1. Fixed filters 0..4 + Scanline-Aware Palette Early-Exit + Selective Exact-Up
     const maxFixT = (isPalette && fi > 0 && form.tag !== 'plte-spatial') ? 1 : 5;
-    let minFixL1 = 1e18, bestFixT = 0;
+    let minFixL1 = 1e18, bestFixT = 0, spDominated = false;
     for (let t = 0; t < maxFixT; t++) {
       const ch = new Uint8Array(height).fill(t);
       const it = evalCandidate(`fix${t}`, all[t], ch, 'fixed', t === 0 && isPalette);
       if (it && it.estTotal < minFixL1) { minFixL1 = it.estTotal; bestFixT = t; }
+      if (t === 0 && fi === 0 && form.scanlineMeta) {
+        const spCands = buildScanlinePaletteCandidates(
+          form.scanlineMeta.colours,
+          form.scanlineMeta.baseIdx,
+          width,
+          height,
+          form.scanlineMeta.edgeW,
+        );
+        for (let si = 0; si < spCands.length; si++) {
+          results.push(spCands[si]);
+          mustL6.push(spCands[si]);
+          if (spCands[si].estTotal < bestScanlinePalEst) bestScanlinePalEst = spCands[si].estTotal;
+        }
+        if (bestScanlinePalEst < minFixL1 * 0.68) { spDominated = true; break; }
+      }
       if (t === 0 && zeroCount > 0 && isPalette) {
         const sel4 = smartSelectiveUp(ch, isZeroUp, rowTrans, 4);
         evalCandidate('fix0+selUp4', assembleRows(all, sel4, height, rowLen), sel4, 'sel-up', true);
@@ -1805,6 +1832,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
         evalCandidate('fix0+up1', assembleRows(all, up1, height, rowLen), up1, 'fixed-up', false);
       }
     }
+    if (spDominated) break;
 
     if (!isPalette) {
       evalCandidate('minsum', assembleRows(all, minsum, height, rowLen), minsum, 'heur', false);
@@ -1818,30 +1846,14 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       continue;
     }
 
-    // 2a. Scanline-Aware Palette Encoders (Overlapped-DB4 Color-Invariant 4x + Exact 0-Miss Eulerian 2x)
-    if (fi === 0 && form.scanlineMeta) {
-      const spCands = buildScanlinePaletteCandidates(
-        form.scanlineMeta.colours,
-        form.scanlineMeta.baseIdx,
-        width,
-        height,
-        form.scanlineMeta.edgeW,
-      );
-      for (let si = 0; si < spCands.length; si++) {
-        results.push(spCands[si]);
-        mustL6.push(spCands[si]);
-        if (spCands[si].estTotal < bestScanlinePalEst) bestScanlinePalEst = spCands[si].estTotal;
-      }
-    }
-
     // 2b. Structural Zero-Up Hybrid Band + 6-State 16-Row Viterbi Hybrid (skip expensive v16 if scanline-pal already dominates!)
     const runDeepBands = form.bpp === 1 && (fi === 0 || form.tag === 'plte-spatial');
     if (runDeepBands) {
-      if (fi === 0 && zeroCount === 0 && bestScanlinePalEst > minFixL1 * 0.85) {
+      if (fi === 0 && zeroCount === 0 && bestScanlinePalEst > minFixL1 * 0.68) {
         const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, 4, useFiltBand);
         evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', true);
       }
-      if (form.tag === 'plte-spatial' && zeroCount > 0 && bestScanlinePalEst > minFixL1 * 0.85) {
+      if (form.tag === 'plte-spatial' && zeroCount > 0 && bestScanlinePalEst > minFixL1 * 0.68) {
         const v16 = viterbi16SixState(all, height, rowLen, isZeroUp, 5, 6);
         evalCandidate('v16-6st', v16.raw, v16.choices, 'v16', true);
       }
@@ -1949,7 +1961,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
   greyQueue.sort((a, b) => a.minFixL1 - b.minFixL1);
   for (let gi = 0; gi < greyQueue.length; gi++) {
     const gq = greyQueue[gi];
-    if (gq.minFixL1 > bestGreyFixL1 * 1.012) continue;
+    if (gi > 0 && gq.minFixL1 > bestGreyFixL1 * 1.003) continue;
     const { form, all, rowLen, isZeroUp, structBandCuts, minFixL1, evalCandidate, useFiltBand } = gq;
     if (minFixL1 <= 75000) {
       if (!form.isGreyRamp) {
