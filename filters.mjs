@@ -665,10 +665,6 @@ function buildGreyRampForms(g, width, height) {
         for (let i = pal.length - 1; i >= 0; i--) defaultSlot[pal[i]] = i;
         for (const p of placed) defaultSlot[p.bg] = p.bgSlot;
         const palGrey = Uint8Array.from(pal);
-        const samples = mapGreyRampColVit(g, width, height, palGrey, 0);
-        const plte = new Uint8Array(pal.length * 3);
-        for (let i = 0; i < pal.length; i++) plte[i * 3] = plte[i * 3 + 1] = plte[i * 3 + 2] = pal[i];
-        out.push({ colourType: 3, bpp: 1, samples, plte, trns: null, tag: 'gr-cmp', nColors: pal.length, isGreyRamp: true, palGrey, canonSlot: defaultSlot });
 
         // 1b. Smooth-CC Multi-Hub Compact Shadow-PLTE (keeps smooth-used wing values intact inside smooth gradient CCs!)
         const n = width * height;
@@ -779,6 +775,11 @@ function buildGreyRampForms(g, width, height) {
           const plteS = new Uint8Array(palS.length * 3);
           for (let i = 0; i < palS.length; i++) plteS[i * 3] = plteS[i * 3 + 1] = plteS[i * 3 + 2] = palS[i];
           out.push({ colourType: 3, bpp: 1, samples: idxS, plte: plteS, trns: null, tag: 'gr-scc', nColors: palS.length, isGreyRamp: true, palGrey: palGreyS, canonSlot: canonS });
+        } else {
+          const samples = mapGreyRampColVit(g, width, height, palGrey, 0);
+          const plte = new Uint8Array(pal.length * 3);
+          for (let i = 0; i < pal.length; i++) plte[i * 3] = plte[i * 3 + 1] = plte[i * 3 + 2] = pal[i];
+          out.push({ colourType: 3, bpp: 1, samples, plte, trns: null, tag: 'gr-cmp', nColors: pal.length, isGreyRamp: true, palGrey, canonSlot: defaultSlot });
         }
       }
     }
@@ -1882,8 +1883,8 @@ export function screenCandidates(rgba, width, height, topK = 1) {
 
       let filtOnly = false;
       if (form.bpp === 3) {
-        const zDef = deflateSync(all[bestFixT], { level: 5, memLevel: 8 }).length;
-        const zFlt = deflateSync(all[bestFixT], { level: 5, memLevel: 8, strategy: constants.Z_FILTERED }).length;
+        const zDef = deflateSync(all[bestFixT], { level: 4, memLevel: 8 }).length;
+        const zFlt = deflateSync(all[bestFixT], { level: 4, memLevel: 8, strategy: constants.Z_FILTERED }).length;
         filtOnly = zFlt < zDef * 0.995;
       }
 
@@ -1908,7 +1909,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
         }
       }
 
-      // On complex mixed photo+UI RGB scenes (bpp === 3 && minFixL1 > 150KB):
+      // On complex mixed photo+UI RGB/RGBA scenes:
       // f2-Preference Smart-Cut Viterbi + short-island cleanup inside f4 photo runs!
       if (runVsmart) {
         const f2Pref = new Uint8Array(height);
@@ -2071,7 +2072,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
     const curBest = topPool[0];
     let f0Cnt = 0;
     for (let y = 0; y < height; y++) if (curBest.choices[y] === 0) f0Cnt++;
-    if (!curBest.family.endsWith('/vsmart') && f0Cnt < height * 0.96) {
+    if (!curBest.family.endsWith('/vsmart') && f0Cnt < height * 0.90) {
       const pol = fastCenteredL6(curBest.all, curBest.choices, height, curBest.rowLen, Boolean(curBest.filtBetter), curBest.rowSums);
       if (pol.flips > 0) {
         const { score, monoL6, filtBetter } = multiBlockL6Score(pol.raw, pol.choices, height, curBest.rowLen, curBest.overhead, false, curBest.form.bpp, curBest.useFilt);

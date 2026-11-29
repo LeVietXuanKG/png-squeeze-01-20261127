@@ -117,10 +117,12 @@ function buildExactEulerianWalk(edges, requiredNodes, preferredStart, U, edgeWei
       trails.push(cycV);
     }
   }
+  const tW = edgeWeight ? (tr) => { let s = 0; for (let i = 0; i + 1 < tr.length; i++) s += (edgeWeight.get(tr[i] * U + tr[i + 1]) || 0); return s; } : null;
   trails.sort((a, b) => {
     const sa = (a[0] === preferredStart && a[1] === preferredStart) ? 2 : (a[0] === preferredStart ? 1 : 0);
     const sb = (b[0] === preferredStart && b[1] === preferredStart) ? 2 : (b[0] === preferredStart ? 1 : 0);
-    return sb - sa;
+    if (sa !== sb) return sb - sa;
+    return tW ? (tW(b) - tW(a)) : 0;
   });
   const walk = [];
   for (let i = 0; i < trails.length; i++) {
@@ -245,8 +247,8 @@ function buildOdb4Candidate(grid, colors, w, h, U, edgeColor, distinctRows, runL
     else distFromDiv[d] = d - lastDiv;
   }
 
-  // Test 2 diverse B(2,4) De Bruijn cycles (1 on huge images) and keep the smallest L8+PLTE candidate
-  const db4Pool = (D > 900 || w * h > 2500000) ? [9] : [9, 12];
+  // Test top B(2,4) De Bruijn cycle (#9) for fast, consistent 4x coverage
+  const db4Pool = [9];
   let bestCand = null;
   let bestScore = 1e18;
 
