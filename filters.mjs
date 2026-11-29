@@ -1741,6 +1741,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
   const mustL6 = [];
   const greyQueue = [];
   let bestGreyFixL1 = 1e18;
+  let bestScanlinePalEst = 1e18;
 
   for (let fi = 0; fi < forms.length; fi++) {
     const form = forms[fi];
@@ -1817,20 +1818,7 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       continue;
     }
 
-    // 2. Structural Zero-Up Hybrid Band + 6-State 16-Row Viterbi Hybrid (spatial flat palette form)
-    const runDeepBands = form.bpp === 1 && (fi === 0 || form.tag === 'plte-spatial');
-    if (runDeepBands) {
-      if (fi === 0 && zeroCount === 0) {
-        const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, 4, useFiltBand);
-        evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', true);
-      }
-      if (form.tag === 'plte-spatial' && zeroCount > 0) {
-        const v16 = viterbi16SixState(all, height, rowLen, isZeroUp, 5, 6);
-        evalCandidate('v16-6st', v16.raw, v16.choices, 'v16', true);
-      }
-    }
-
-    // 2b. Scanline-Aware Palette Encoders (Overlapped-DB4 Color-Invariant 4x + Exact 0-Miss Eulerian 2x)
+    // 2a. Scanline-Aware Palette Encoders (Overlapped-DB4 Color-Invariant 4x + Exact 0-Miss Eulerian 2x)
     if (fi === 0 && form.scanlineMeta) {
       const spCands = buildScanlinePaletteCandidates(
         form.scanlineMeta.colours,
@@ -1842,6 +1830,20 @@ export function screenCandidates(rgba, width, height, topK = 1) {
       for (let si = 0; si < spCands.length; si++) {
         results.push(spCands[si]);
         mustL6.push(spCands[si]);
+        if (spCands[si].estTotal < bestScanlinePalEst) bestScanlinePalEst = spCands[si].estTotal;
+      }
+    }
+
+    // 2b. Structural Zero-Up Hybrid Band + 6-State 16-Row Viterbi Hybrid (skip expensive v16 if scanline-pal already dominates!)
+    const runDeepBands = form.bpp === 1 && (fi === 0 || form.tag === 'plte-spatial');
+    if (runDeepBands) {
+      if (fi === 0 && zeroCount === 0 && bestScanlinePalEst > minFixL1 * 0.85) {
+        const gStruct = greedyBandWithZeroUp(all, height, rowLen, structBandCuts, isZeroUp, 4, useFiltBand);
+        evalCandidate('gstruct-up', gStruct.raw, gStruct.choices, 'gstruct', true);
+      }
+      if (form.tag === 'plte-spatial' && zeroCount > 0 && bestScanlinePalEst > minFixL1 * 0.85) {
+        const v16 = viterbi16SixState(all, height, rowLen, isZeroUp, 5, 6);
+        evalCandidate('v16-6st', v16.raw, v16.choices, 'v16', true);
       }
     }
 

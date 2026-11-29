@@ -900,8 +900,7 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
       rng ^= rng << 13; rng ^= rng >>> 17; rng ^= rng << 5;
       return (rng >>> 0) / 4294967296;
     };
-    const extraHuf = remIters >= 8 ? 1 : 0;
-    const totalIt = remIters + extraHuf;
+    const totalIt = remIters;
     const hufStart = Math.max(1, remIters - 2);
     let prevHufRef = null;
     for (let it = 0; it < totalIt; it++) {
@@ -983,9 +982,6 @@ function iterateOptimalBlock(core, data, start, end, iterations = 6, basinList =
     const rem = Math.max(0, iterations - 1);
     if (rem > 0) {
       convergeFrom(probes[0].b, probes[0].dyn, probes[0].lf, probes[0].df, rem);
-      if (probes.length >= 2 && rem >= 8 && (end - start) <= 700000 && probes[1].curBits <= probes[0].curBits * 1.035) {
-        convergeFrom(probes[1].b, probes[1].dyn, probes[1].lf, probes[1].df, Math.min(6, Math.floor(rem * 0.45)));
-      }
     }
   }
 
@@ -1438,10 +1434,7 @@ function mergeAdjacentBlocks(core, data, blocks, mergeIters, pureSmooth = false)
         }
       }
       const fastComb = fastDynamicBlockBits(lf, df, ex);
-      if (fastComb <= combBits + 240) {
-        const exComb = exactDynamicBlockBitsOnly(lf, df, ex);
-        if (exComb <= combBits + 48) tryMerge = true;
-      }
+      if (fastComb <= combBits + 32) tryMerge = true;
     }
     if (tryMerge) {
       const donor = (a.end - a.start >= c.end - c.start ? a : c);
@@ -1475,7 +1468,7 @@ function blockBasinsFor(sB, eB, rowLen, filterChoices, isSmall) {
   if (onlyFix4 && eB - sB >= 60000) return [0];
   if (onlyFix0) return isSmall ? [1, 2] : [1];
   if (isSmall) return [0, 1, 3];
-  if (eB - sB >= 60000) return f4Cnt * 2 >= rCnt ? [0, 3] : [1, 3];
+  if (eB - sB >= 200000) return f4Cnt * 2 >= rCnt ? [0, 3] : [1, 3];
   return [1];
 }
 
@@ -1498,7 +1491,7 @@ export function deflateOptimal(data, {
   maxRePasses = 1,
 } = {}) {
   const isSmall = data.length <= 1200000;
-  const pureSmooth = false;
+  const pureSmooth = bpp === 4;
   const { core } = loadMatchTableWasm(data, rowLen, bpp, maxDepthBT4, maxChainHC3, exLimit);
   // Always use Basin 1 for Pass-1 global tokenization (preserves crisp structural splits on mixed photo+UI scenes!)
   const single = iterateOptimalBlock(core, data, 0, data.length, globalIters, [1], null, pureSmooth);
@@ -1530,12 +1523,12 @@ export function deflateOptimal(data, {
         const bList = blockBasinsFor(sB, eB, rowLen, filterChoices, compactSmall);
         const iters = passIdx === 0
           ? blockIters
-          : (useWarm ? (compactSmall ? 6 : 3) : Math.max(4, Math.min(8, Math.floor(blockIters * 0.55))));
+          : (useWarm ? 1 : Math.max(2, Math.min(3, blockIters - 2)));
         const blk = iterateOptimalBlock(core, data, sB, eB, iters, bList, useWarm ? donor.warm : null, pureSmooth);
         blockCache.set(key, blk);
         blocks.push(blk);
       }
-      const merged = mergeAdjacentBlocks(core, data, blocks, compactSmall ? 4 : 2, pureSmooth);
+      const merged = mergeAdjacentBlocks(core, data, blocks, 1, pureSmooth);
       for (const mb of merged.blocks) {
         const mk = `${mb.start}:${mb.end}`;
         const prev = blockCache.get(mk);
@@ -1587,7 +1580,7 @@ export function deflateOptimal(data, {
     const blk = bestBlocks[i];
     if (blk.mode === 'dynamic' && blk.info && blk.warm) {
       const lf = blk.warm.lf, df = blk.warm.df;
-      for (const thr of [2, 3, 6, 8, 12, 16, 24]) {
+      for (const thr of [3, 8, 16]) {
         const lc = optimizeHuffmanForRle(lf, 286, SMOOTH_LIT, thr);
         SMOOTH_LIT[256] = 1;
         const dc = optimizeHuffmanForRle(df, 30, SMOOTH_DIST, thr);

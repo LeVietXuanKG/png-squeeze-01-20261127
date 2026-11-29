@@ -245,8 +245,8 @@ function buildOdb4Candidate(grid, colors, w, h, U, edgeColor, distinctRows, runL
     else distFromDiv[d] = d - lastDiv;
   }
 
-  // Test 2 diverse B(2,4) De Bruijn cycles and keep the smallest L6+PLTE candidate (~15ms total)
-  const db4Pool = [9, 12];
+  // Test 2 diverse B(2,4) De Bruijn cycles (1 on huge images) and keep the smallest L8+PLTE candidate
+  const db4Pool = (D > 900 || w * h > 2500000) ? [9] : [9, 12];
   let bestCand = null;
   let bestScore = 1e18;
 
@@ -683,62 +683,189 @@ function buildOdb4Candidate(grid, colors, w, h, U, edgeColor, distinctRows, runL
 function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
   const rowAllEdge = new Uint8Array(h);
   const rowEqPrev = new Uint8Array(h);
+  const rowTr = new Int32Array(h);
+  const nextDiff = new Int32Array(h);
   for (let y = 0; y < h; y++) {
     const r = y * w;
-    let ae = 1;
-    for (let x = 0; x < w; x++) if (grid[r + x] !== edgeColor) { ae = 0; break; }
-    rowAllEdge[y] = ae;
-    if (y > 0) {
-      const rp = r - w;
-      let eq = 1;
-      for (let x = 0; x < w; x++) if (grid[r + x] !== grid[rp + x]) { eq = 0; break; }
-      rowEqPrev[y] = eq;
+    let ae = 1, eq = y > 0 ? 1 : 0, t = 0;
+    for (let x = 0; x < w; x++) {
+      const c = grid[r + x];
+      if (c !== edgeColor) ae = 0;
+      if (eq && c !== grid[r - w + x]) eq = 0;
+      if (x > 0 && c !== grid[r + x - 1]) t++;
     }
+    rowAllEdge[y] = ae;
+    rowEqPrev[y] = eq;
+    rowTr[y] = t;
+  }
+  for (let y = h - 1; y >= 0; y--) {
+    nextDiff[y] = (y + 1 < h && rowEqPrev[y + 1]) ? nextDiff[y + 1] : y + 1;
   }
 
-  const modes = ['p0', 'p1', 'eq1'];
+  const buildEmPlan = (minL, allowRunPair) => {
+    const gramCache = new Map();
+    const pairTrCache = new Map();
+    const getGrams = (y0, y1) => {
+      const key = y0 * 16384 + y1;
+      let res = gramCache.get(key);
+      if (res) return res;
+      res = [];
+      const r0 = y0 * w, r1 = y1 * w;
+      for (let x = 0; x + minL <= w; x++) {
+        let allEq = true, h32 = 0;
+        const p0 = grid[r0 + x] * U + grid[r1 + x];
+        for (let j = 0; j < minL; j++) {
+          const pj = grid[r0 + x + j] * U + grid[r1 + x + j];
+          if (pj !== p0) allEq = false;
+          h32 = (Math.imul(h32, 131) + pj) >>> 0;
+        }
+        if (!allEq) res.push(h32);
+      }
+      gramCache.set(key, res);
+      return res;
+    };
+    const getPTr = (y0, y1) => {
+      const key = y0 * 16384 + y1;
+      let v = pairTrCache.get(key);
+      if (v !== undefined) return v;
+      let t = 0;
+      const r0 = y0 * w, r1 = y1 * w;
+      for (let x = 1; x < w; x++) {
+        if (grid[r0 + x] !== grid[r0 + x - 1] || grid[r1 + x] !== grid[r1 + x - 1]) t++;
+      }
+      pairTrCache.set(key, t);
+      return t;
+    };
+    let plan = [];
+    for (let y = 0; y < h;) {
+      if (rowAllEdge[y]) { plan.push({ kind: 0, y, y2: y, end: y + 1 }); y++; continue; }
+      if (y > 0 && rowEqPrev[y]) { plan.push({ kind: 3, y, y2: y, end: y + 1 }); y++; continue; }
+      if (y + 1 < h && rowEqPrev[y + 1]) {
+        plan.push({ kind: 1, y, y2: y, end: y + 1 });
+        plan.push({ kind: 3, y: y + 1, y2: y + 1, end: y + 2 });
+        y += 2;
+        continue;
+      }
+      if (y + 1 < h && !rowAllEdge[y + 1]) { plan.push({ kind: 2, y, y2: y + 1, end: y + 2 }); y += 2; }
+      else { plan.push({ kind: 1, y, y2: y, end: y + 1 }); y++; }
+    }
+    const bw = minL >= 7 ? 3.0 : (minL >= 5 ? 2.0 : 1.5);
+    const dp = new Float64Array(h + 1);
+    const parK = new Int8Array(h + 1);
+    const parFrom = new Int32Array(h + 1);
+    const parY2 = new Int32Array(h + 1);
+    for (let it = 0; it < 6; it++) {
+      const dict = new Map();
+      for (let i = 0; i < plan.length; i++) {
+        const p = plan[i];
+        if (p.kind !== 2) continue;
+        const seen = new Set();
+        const rg = getGrams(p.y, p.y2);
+        for (let j = 0; j < rg.length; j++) {
+          const h32 = rg[j];
+          if (!seen.has(h32)) { seen.add(h32); dict.set(h32, (dict.get(h32) || 0) + 1); }
+        }
+      }
+      dp.fill(1e18);
+      dp[0] = 0;
+      for (let r = 0; r < h; r++) {
+        const base = dp[r];
+        if (base >= 1e17) continue;
+        if (rowAllEdge[r]) {
+          if (base < dp[r + 1]) { dp[r + 1] = base; parK[r + 1] = 0; parFrom[r + 1] = r; }
+          continue;
+        }
+        if (r > 0 && rowEqPrev[r]) {
+          if (base + 0.1 < dp[r + 1]) { dp[r + 1] = base + 0.1; parK[r + 1] = 3; parFrom[r + 1] = r; }
+          continue;
+        }
+        const cost1 = base + 20 + 0.4 * rowTr[r];
+        if (cost1 < dp[r + 1]) { dp[r + 1] = cost1; parK[r + 1] = 1; parFrom[r + 1] = r; }
+        if (r + 1 < h && !rowAllEdge[r + 1]) {
+          let bonus = 0;
+          const rg = getGrams(r, r + 1);
+          for (let j = 0; j < rg.length; j++) {
+            const f = dict.get(rg[j]) || 0;
+            if (f >= 2) bonus += Math.log2(f);
+          }
+          const cost2 = base + 25 + 0.4 * getPTr(r, r + 1) - bw * bonus;
+          if (cost2 < dp[r + 2]) { dp[r + 2] = cost2; parK[r + 2] = 2; parFrom[r + 2] = r; parY2[r + 2] = r + 1; }
+        }
+        if (allowRunPair && r + 1 < h && rowEqPrev[r + 1]) {
+          const r2 = nextDiff[r];
+          if (r2 < h && !rowAllEdge[r2] && r2 - r <= 4) {
+            const rEnd = nextDiff[r2];
+            let bonus = 0;
+            const rg = getGrams(r, r2);
+            for (let j = 0; j < rg.length; j++) {
+              const f = dict.get(rg[j]) || 0;
+              if (f >= 2) bonus += Math.log2(f);
+            }
+            const costR = base + 29 + 0.4 * getPTr(r, r2) - bw * bonus + 0.1 * (rEnd - r - 2);
+            if (costR < dp[rEnd]) { dp[rEnd] = costR; parK[rEnd] = 4; parFrom[rEnd] = r; parY2[rEnd] = r2; }
+          }
+        }
+      }
+      const np = [];
+      for (let cur = h; cur > 0;) {
+        const k = parK[cur], fr = parFrom[cur];
+        if (k === 2 || k === 4) np.push({ kind: k, y: fr, y2: parY2[cur], end: cur });
+        else np.push({ kind: k, y: fr, y2: fr, end: cur });
+        cur = fr;
+      }
+      np.reverse();
+      plan = np;
+    }
+    return plan;
+  };
+
+  const modes = (w * h <= 1600000) ? ['p0', 'p1', 'eq1', 'rp7', 'em4'] : ['p0', 'eq1'];
   let bestCand = null;
   let bestScore = 1e18;
 
   for (let mi = 0; mi < modes.length; mi++) {
     const mode = modes[mi];
-    const rowPlan = [];
-    if (mode === 'p0' || mode === 'p1') {
+    let rowPlan = [];
+    if (mode === 'rp7') {
+      rowPlan = buildEmPlan(7, true);
+    } else if (mode === 'em4') {
+      rowPlan = buildEmPlan(4, false);
+    } else if (mode === 'p0' || mode === 'p1') {
       let y = 0;
-      if (mode === 'p1') { rowPlan.push({ kind: 1, y: 0 }); y = 1; }
+      if (mode === 'p1') { rowPlan.push({ kind: 1, y: 0, y2: 0, end: 1 }); y = 1; }
       while (y < h) {
         if (rowAllEdge[y]) {
           let y1 = y + 1;
           while (y1 < h && rowAllEdge[y1]) y1++;
           const take = (y1 - y) - ((y1 - y) & 1);
           if (take >= 2) {
-            for (let r = y; r < y + take; r++) rowPlan.push({ kind: 0, y: r });
+            for (let r = y; r < y + take; r++) rowPlan.push({ kind: 0, y: r, y2: r, end: r + 1 });
             y += take;
             continue;
           }
         }
         if (y + 1 < h && y > 0 && rowEqPrev[y] && rowEqPrev[y + 1]) {
-          rowPlan.push({ kind: 3, y });
-          rowPlan.push({ kind: 3, y: y + 1 });
+          rowPlan.push({ kind: 3, y, y2: y, end: y + 1 });
+          rowPlan.push({ kind: 3, y: y + 1, y2: y + 1, end: y + 2 });
           y += 2;
           continue;
         }
-        if (y + 1 < h) { rowPlan.push({ kind: 2, y }); y += 2; }
-        else { rowPlan.push({ kind: 1, y }); y++; }
+        if (y + 1 < h) { rowPlan.push({ kind: 2, y, y2: y + 1, end: y + 2 }); y += 2; }
+        else { rowPlan.push({ kind: 1, y, y2: y, end: y + 1 }); y++; }
       }
     } else {
       let y = 0;
       while (y < h) {
-        if (rowAllEdge[y]) { rowPlan.push({ kind: 0, y }); y++; continue; }
-        if (y > 0 && rowEqPrev[y]) { rowPlan.push({ kind: 3, y }); y++; continue; }
+        if (rowAllEdge[y]) { rowPlan.push({ kind: 0, y, y2: y, end: y + 1 }); y++; continue; }
+        if (y > 0 && rowEqPrev[y]) { rowPlan.push({ kind: 3, y, y2: y, end: y + 1 }); y++; continue; }
         if (y + 1 < h && rowEqPrev[y + 1]) {
-          rowPlan.push({ kind: 1, y });
-          rowPlan.push({ kind: 3, y: y + 1 });
+          rowPlan.push({ kind: 1, y, y2: y, end: y + 1 });
+          rowPlan.push({ kind: 3, y: y + 1, y2: y + 1, end: y + 2 });
           y += 2;
           continue;
         }
-        if (y + 1 < h && !rowAllEdge[y + 1]) { rowPlan.push({ kind: 2, y }); y += 2; }
-        else { rowPlan.push({ kind: 1, y }); y++; }
+        if (y + 1 < h && !rowAllEdge[y + 1]) { rowPlan.push({ kind: 2, y, y2: y + 1, end: y + 2 }); y += 2; }
+        else { rowPlan.push({ kind: 1, y, y2: y, end: y + 1 }); y++; }
       }
     }
 
@@ -746,9 +873,9 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
     const edges = [];
     let pairBands = 0;
     for (let i = 0; i < rowPlan.length; i++) {
-      if (rowPlan[i].kind !== 2) continue;
+      if (rowPlan[i].kind !== 2 && rowPlan[i].kind !== 4) continue;
       pairBands++;
-      const r0 = rowPlan[i].y * w, r1 = r0 + w;
+      const r0 = rowPlan[i].y * w, r1 = rowPlan[i].y2 * w;
       for (let x = 0; x < w; x++) {
         const a = grid[r0 + x], b = grid[r1 + x], k = a * U + b;
         if (!eFreq.has(k)) edges.push([a, b]);
@@ -833,8 +960,7 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
         if (!ok) break;
       } else {
         rowType[p.y] = 3;
-        rowType[p.y + 1] = 1;
-        const r0 = p.y * w, r1 = r0 + w;
+        const r0 = p.y * w, r1 = p.y2 * w;
         for (let x = 0; x < w; x++) {
           const s = pairSlot[grid[r0 + x] * U + grid[r1 + x]];
           if (s < 0) { ok = false; break; }
@@ -844,6 +970,15 @@ function buildEuler2xCandidate(grid, colors, w, h, U, edgeColor) {
           idxBuf[r1 + x] = ns;
         }
         if (!ok) break;
+        for (let yr = p.y + 1; yr < p.y2; yr++) {
+          idxBuf.set(idxBuf.subarray(r0, r0 + w), yr * w);
+          rowType[yr] = 2;
+        }
+        rowType[p.y2] = 1;
+        for (let yr = p.y2 + 1; yr < p.end; yr++) {
+          idxBuf.set(idxBuf.subarray(r1, r1 + w), yr * w);
+          rowType[yr] = 2;
+        }
       }
     }
     if (!ok) continue;
